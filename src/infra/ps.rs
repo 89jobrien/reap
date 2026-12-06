@@ -76,7 +76,7 @@ mod tests {
     fn etime_parses_all_forms() {
         assert_eq!(parse_etime("12:34"), Some(754));
         assert_eq!(parse_etime("01:02:03"), Some(3_723));
-        assert_eq!(parse_etime("1-02:03:04"), Some(90_184));
+        assert_eq!(parse_etime("1-02:03:04"), Some(93_784));
     }
 
     #[test]
