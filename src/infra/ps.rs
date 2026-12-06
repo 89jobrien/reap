@@ -1,0 +1,100 @@
+//! `ProcessSource` backed by `ps`.
+
+use crate::domain::{Proc, ProcessSource};
+use std::process::Command;
+
+pub struct PsSource;
+
+impl ProcessSource for PsSource {
+    fn snapshot(&self) -> Result<Vec<Proc>, String> {
+        let out = Command::new("ps")
+            .args(["-Ao", "pid=,ppid=,rss=,etime=,args="])
+            .output()
+            .map_err(|e| format!("failed to run ps: {e}"))?;
+        if !out.status.success() {
+            return Err("ps exited with an error".into());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(parse_line)
+            .collect())
+    }
+}
+
+fn parse_line(line: &str) -> Option<Proc> {
+    let mut rest = line;
+    let pid = take(&mut rest).parse::<u32>().ok()?;
+    let ppid = take(&mut rest).parse::<u32>().ok()?;
+    let rss_kb = take(&mut rest).parse::<u64>().ok()?;
+    let age_secs = parse_etime(take(&mut rest)).unwrap_or(0);
+    let args = rest.trim().to_string();
+    let argv0 = args
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    Some(Proc {
+        pid,
+        ppid,
+        rss_kb,
+        age_secs,
+        argv0,
+        args,
+    })
+}
+
+/// Pops the next whitespace-delimited token off `rest`.
+fn take<'a>(rest: &mut &'a str) -> &'a str {
+    let s = rest.trim_start();
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    let (tok, tail) = s.split_at(end);
+    *rest = tail;
+    tok
+}
+
+/// Parses ps etime: [[dd-]hh:]mm:ss.
+fn parse_etime(s: &str) -> Option<u64> {
+    let (days, hms) = match s.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, s),
+    };
+    let mut secs = 0u64;
+    for part in hms.split(':') {
+        secs = secs * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(days * 86_400 + secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn etime_parses_all_forms() {
+        assert_eq!(parse_etime("12:34"), Some(754));
+        assert_eq!(parse_etime("01:02:03"), Some(3_723));
+        assert_eq!(parse_etime("1-02:03:04"), Some(90_184));
+    }
+
+    #[test]
+    fn take_splits_tokens() {
+        let mut s = "  12  345 rest of args";
+        assert_eq!(take(&mut s), "12");
+        assert_eq!(take(&mut s), "345");
+        assert_eq!(s.trim(), "rest of args");
+    }
+
+    #[test]
+    fn parse_line_reads_ps_row() {
+        let p = parse_line("  123     1  2048 01:02:03 /opt/homebrew/bin/claude --resume x")
+            .expect("row should parse");
+        assert_eq!(p.pid, 123);
+        assert_eq!(p.ppid, 1);
+        assert_eq!(p.rss_kb, 2048);
+        assert_eq!(p.age_secs, 3_723);
+        assert_eq!(p.argv0, "claude");
+    }
+}

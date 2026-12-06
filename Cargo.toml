@@ -1,0 +1,9 @@
+[package]
+name = "reap"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "List and close memory-hungry dev processes (Claude sessions, rust-analyzer, cargo/rustc)"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
