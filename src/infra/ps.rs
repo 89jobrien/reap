@@ -26,7 +26,8 @@ fn parse_line(line: &str) -> Option<Proc> {
     let pid = take(&mut rest).parse::<u32>().ok()?;
     let ppid = take(&mut rest).parse::<u32>().ok()?;
     let rss_kb = take(&mut rest).parse::<u64>().ok()?;
-    let age_secs = parse_etime(take(&mut rest)).unwrap_or(0);
+    // Invalid etime is not silently treated as age 0; skip the row.
+    let age_secs = parse_etime(take(&mut rest))?;
     let args = rest.trim().to_string();
     let argv0 = args
         .split_whitespace()
@@ -96,5 +97,10 @@ mod tests {
         assert_eq!(p.rss_kb, 2048);
         assert_eq!(p.age_secs, 3_723);
         assert_eq!(p.argv0, "claude");
+    }
+
+    #[test]
+    fn invalid_etime_skips_row() {
+        assert!(parse_line("  123     1  2048 not-a-time claude").is_none());
     }
 }

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "algorithm": "sha256-normalized-core-contract-v1",
+  "surfaces": [
+    {
+      "name": "reap-domain",
+      "path": "src/domain.rs",
+      "hash": "48413301247e6126fcf016ddd3813f4a10b7440405b35c4265a248bdbf588657"
+    }
+  ]
+}

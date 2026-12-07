@@ -27,9 +27,14 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: taiki-e/install-action@6c6fd71fe4fb72c3697d269963d0e15df8adedad # v2.85.10
+        with:
+          tool: cargo-deny
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --all-targets --workspace -- -D warnings
+      - name: Cargo deny
+        run: cargo deny check
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --workspace

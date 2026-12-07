@@ -142,9 +142,10 @@ pub fn parse_duration(s: &str) -> Result<u64, String> {
         Some('d') => (&s[..s.len() - 1], 86_400),
         _ => (s, 1),
     };
+    let invalid = || format!("invalid duration: {s}");
     num.parse::<u64>()
-        .map(|n| n * mult)
-        .map_err(|_| format!("invalid duration: {s}"))
+        .map_err(|_| invalid())
+        .and_then(|n| n.checked_mul(mult).ok_or_else(invalid))
 }
 
 #[cfg(test)]
@@ -206,5 +207,8 @@ mod tests {
         assert_eq!(parse_duration("12h"), Ok(43_200));
         assert_eq!(parse_duration("3d"), Ok(259_200));
         assert!(parse_duration("abc").is_err());
+        assert!(parse_duration("18446744073709551616").is_err());
+        assert!(parse_duration("18446744073709551615d").is_err());
+        assert_eq!(parse_duration("18446744073709551615"), Ok(u64::MAX));
     }
 }

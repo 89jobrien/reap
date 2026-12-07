@@ -26,21 +26,32 @@ impl Signaller for KillSignaller {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        send(pid, "KILL")
+        send(pid, "KILL")?;
+        if alive(pid) {
+            Err(format!("pid {pid} still alive after SIGKILL"))
+        } else {
+            Ok(())
+        }
     }
 }
 
 fn send(pid: u32, sig: &str) -> Result<(), String> {
-    let status = Command::new("kill")
+    let out = Command::new("kill")
         .arg(format!("-{sig}"))
         .arg(pid.to_string())
-        .status()
+        .output()
         .map_err(|e| format!("failed to run kill: {e}"))?;
-    if status.success() {
+    if out.status.success() || is_no_such_process(&out.stderr) {
         Ok(())
     } else {
-        Err(format!("kill -{sig} exited with {status}"))
+        Err(format!("kill -{sig} exited with {}", out.status))
     }
+}
+
+// kill exits nonzero when the target is already gone; that is success for us.
+fn is_no_such_process(stderr: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    s.contains("no such process") || s.contains("no such pid")
 }
 
 fn alive(pid: u32) -> bool {

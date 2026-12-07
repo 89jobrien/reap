@@ -87,7 +87,7 @@ fn main() {
             } else {
                 Ok(None)
             };
-            filter.and_then(|f| close(&source, &signaller, f, &pid, yes))
+            filter.and_then(|f| close(&source, &signaller, f, &pid, yes, std::process::id()))
         }
     };
 
@@ -122,13 +122,14 @@ fn close(
     filter: Option<Filter>,
     pids: &[u32],
     yes: bool,
+    self_pid: u32,
 ) -> Result<(), String> {
     if filter.is_none() && pids.is_empty() {
         return Err("refusing to close everything: pass --kind, --older-than, or --pid".into());
     }
 
     let procs = source.snapshot()?;
-    let plan = plan_close(&procs, filter.as_ref(), pids, std::process::id());
+    let plan = plan_close(&procs, filter.as_ref(), pids, self_pid);
 
     for pid in &plan.missing {
         eprintln!("pid {pid} not found, skipping");
@@ -195,5 +196,103 @@ fn print_table(procs: &[&Proc]) {
             kind,
             args
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct FakeSource(Vec<Proc>);
+
+    impl ProcessSource for FakeSource {
+        fn snapshot(&self) -> Result<Vec<Proc>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct FakeSignaller {
+        signalled: RefCell<Vec<u32>>,
+    }
+
+    impl FakeSignaller {
+        fn new() -> Self {
+            Self {
+                signalled: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn signalled(&self) -> Vec<u32> {
+            self.signalled.borrow().clone()
+        }
+    }
+
+    impl Signaller for FakeSignaller {
+        fn terminate(&self, pid: u32) -> Result<(), String> {
+            self.signalled.borrow_mut().push(pid);
+            Ok(())
+        }
+    }
+
+    fn proc_(pid: u32, ppid: u32, argv0: &str, rss_kb: u64, age_secs: u64) -> Proc {
+        Proc {
+            pid,
+            ppid,
+            rss_kb,
+            age_secs,
+            argv0: argv0.into(),
+            args: argv0.into(),
+        }
+    }
+
+    fn procs() -> Vec<Proc> {
+        vec![
+            proc_(100, 50, "reap", 1, 0),       // self
+            proc_(50, 1, "claude", 300, 9_000), // protected ancestor
+            proc_(60, 1, "claude", 200, 9_000),
+            proc_(70, 1, "claude", 100, 9_000),
+        ]
+    }
+
+    fn claude_filter() -> Option<Filter> {
+        Some(Filter {
+            kind: Some(Kind::Claude),
+            min_age_secs: 0,
+        })
+    }
+
+    #[test]
+    fn close_refuses_without_filter_or_pid() {
+        let src = FakeSource(procs());
+        let sig = FakeSignaller::new();
+        let err = close(&src, &sig, None, &[], true, 100).unwrap_err();
+        assert!(err.contains("refusing"));
+        assert!(sig.signalled().is_empty());
+    }
+
+    #[test]
+    fn close_dry_run_sends_nothing() {
+        let src = FakeSource(procs());
+        let sig = FakeSignaller::new();
+        close(&src, &sig, claude_filter(), &[70, 999], false, 100).unwrap();
+        assert!(sig.signalled().is_empty());
+    }
+
+    #[test]
+    fn close_yes_signals_targets_in_order_and_skips_protected_missing() {
+        let src = FakeSource(procs());
+        let sig = FakeSignaller::new();
+        close(&src, &sig, claude_filter(), &[70, 999], true, 100).unwrap();
+        // largest first; pid 70 via filter+pid deduped; protected 50 + missing 999 skipped
+        assert_eq!(sig.signalled(), vec![60, 70]);
+    }
+
+    #[test]
+    fn close_nothing_to_close_sends_nothing() {
+        let src = FakeSource(vec![proc_(100, 1, "reap", 1, 0)]);
+        let sig = FakeSignaller::new();
+        close(&src, &sig, claude_filter(), &[999], true, 100).unwrap();
+        assert!(sig.signalled().is_empty());
     }
 }

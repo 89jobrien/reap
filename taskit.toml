@@ -1,0 +1,95 @@
+[workspace]
+# root = "/path/to/workspace"  # defaults to Cargo.toml location
+crates = [
+  { dir = "", pkg = "reap" },
+]
+# offline_skip = "test(/.*network.*/)"
+
+# Propagation rules: when a source crate changes, its dependents are
+# automatically included in affected-crate detection.
+#
+# [[workspace.propagation]]
+# source = "my-core"
+# dependents = ["my-engine", "my-cli"]
+
+[protocol]
+# lockfile = "taskit-protocol.lock"
+
+[[protocol.surfaces]]
+name = "reap-domain"
+path = "src/domain.rs"
+
+# Coverage enforcement: run `taskit coverage` to check.
+#
+# [coverage]
+# crate_name = "my-crate"
+# threshold = 80.0
+
+[ci]
+# cruxfile  = "ci.crux"    # path to Cruxfile for Crux pipelines
+fail_fast = true
+
+[[ci.steps]]
+name = "self-check"
+cmd = "self-check"
+gate = true
+
+[[ci.steps]]
+name = "fmt --check"
+cmd = "fmt --check"
+gate = false
+
+[[ci.steps]]
+name = "lint"
+cmd = "lint"
+gate = false
+
+[[ci.steps]]
+name = "compile-tests"
+cmd = "compile-tests"
+gate = false
+
+[[ci.steps]]
+name = "test"
+cmd = "test"
+gate = false
+
+[[ci.steps]]
+name = "check-deps"
+cmd = "check-deps"
+gate = false
+
+[[ci.steps]]
+name = "check-protocol-drift"
+cmd = "check-protocol-drift"
+gate = true
+
+# Metric thresholds for `taskit inspect`. CLI flags override these.
+#
+# [inspect]
+# max_clippy_warnings = 0
+# max_clippy_errors   = 0
+# max_test_failures   = 0
+# max_todo_fixme      = 20   # omit to skip the TODO/FIXME check
+
+# Default retention policy for `taskit clean`. CLI --older-than overrides.
+#
+# [clean]
+# older_than = "7d"  # use `cargo sweep`; omit to run `cargo clean`
+
+# Git flow: main -> develop (work) -> staging (integration) -> release (publish) -> main
+# These are the defaults; uncomment to customize branch names.
+#
+# [flow]
+# main = "main"
+# develop = "develop"
+# staging = "staging"
+# release = "release"
+
+[release]
+# github_repo = "owner/repo"  # auto-detected from git remote
+publish_order = [
+  "reap",
+]
+# skip_docs   = false  # skip `cargo doc` before publishing
+# allow_dirty = false  # publish with uncommitted changes
