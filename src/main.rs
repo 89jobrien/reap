@@ -6,8 +6,8 @@ mod infra;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use domain::{
-    Filter, Kind, Lineage, Proc, ProcessSource, Signaller, Subtree, parse_duration, plan_close,
-    select, select_tree,
+    ClosePlan, Filter, Kind, Lineage, Proc, ProcessSource, Signaller, Subtree, parse_duration,
+    plan_close, select, select_tree,
 };
 use infra::kill::KillSignaller;
 use infra::ps::PsSource;
@@ -47,6 +47,9 @@ enum Cmd {
         /// Close specific PIDs (comma-separated). Combines with the filters.
         #[arg(long, value_delimiter = ',')]
         pid: Vec<u32>,
+        /// Also close every descendant of each match.
+        #[arg(long)]
+        tree: bool,
         /// Actually send signals. Without this, only prints the plan.
         #[arg(long)]
         yes: bool,
@@ -89,6 +92,7 @@ fn main() {
             kind,
             older_than,
             pid,
+            tree,
             yes,
         } => {
             let filter = if kind.is_some() || older_than.is_some() {
@@ -96,7 +100,7 @@ fn main() {
             } else {
                 Ok(None)
             };
-            filter.and_then(|f| close(&source, &signaller, f, &pid, yes, std::process::id()))
+            filter.and_then(|f| close(&source, &signaller, f, &pid, tree, yes, std::process::id()))
         }
     };
 
@@ -141,6 +145,7 @@ fn close(
     signaller: &dyn Signaller,
     filter: Option<Filter>,
     pids: &[u32],
+    tree: bool,
     yes: bool,
     self_pid: u32,
 ) -> Result<(), String> {
@@ -149,7 +154,8 @@ fn close(
     }
 
     let procs = source.snapshot()?;
-    let plan = plan_close(&procs, filter.as_ref(), pids, self_pid);
+    let lineage = Lineage::new(&procs);
+    let plan = plan_close(&lineage, filter.as_ref(), pids, self_pid, tree);
 
     for pid in &plan.missing {
         eprintln!("pid {pid} not found, skipping");
@@ -157,21 +163,25 @@ fn close(
     for p in &plan.protected {
         eprintln!("skipping {} (this reap process or its ancestor)", p.pid);
     }
-    if plan.targets.is_empty() {
+    if plan.roots.is_empty() {
         println!("nothing to close");
         return Ok(());
     }
 
-    print_table(&plan.targets);
-    print_total(&plan.targets, "to free");
+    if tree {
+        print!("{}", render_tree(&lineage, &plan.roots));
+    } else {
+        let rows: Vec<&Proc> = plan.roots.iter().map(|s| s.root).collect();
+        print_table(&rows);
+    }
+    print_total(&flatten(&plan.roots), "to free");
 
     if !yes {
         println!("dry run; re-run with --yes to send signals");
         return Ok(());
     }
 
-    let pids: Vec<u32> = plan.targets.iter().map(|p| p.pid).collect();
-    for (pid, result) in signaller.terminate_all(&pids) {
+    for (pid, result) in signaller.terminate_all(&close_order(&plan)) {
         match result {
             Ok(()) => println!("closed {pid}"),
             Err(e) => eprintln!("failed {pid}: {e}"),
@@ -275,6 +285,16 @@ fn flatten<'a>(forest: &[Subtree<'a>]) -> Vec<&'a Proc> {
     out
 }
 
+/// Signal order: every descendant before its root, roots in plan order.
+fn close_order(plan: &ClosePlan) -> Vec<u32> {
+    let mut pids = Vec::new();
+    for subtree in &plan.roots {
+        pids.extend(subtree.descendants.iter().rev().map(|p| p.pid));
+        pids.push(subtree.root.pid);
+    }
+    pids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,7 +362,7 @@ mod tests {
     fn close_refuses_without_filter_or_pid() {
         let src = FakeSource(procs());
         let sig = FakeSignaller::new();
-        let err = close(&src, &sig, None, &[], true, 100).unwrap_err();
+        let err = close(&src, &sig, None, &[], false, true, 100).unwrap_err();
         assert!(err.contains("refusing"));
         assert!(sig.signalled().is_empty());
     }
@@ -351,7 +371,7 @@ mod tests {
     fn close_dry_run_sends_nothing() {
         let src = FakeSource(procs());
         let sig = FakeSignaller::new();
-        close(&src, &sig, claude_filter(), &[70, 999], false, 100).unwrap();
+        close(&src, &sig, claude_filter(), &[70, 999], false, false, 100).unwrap();
         assert!(sig.signalled().is_empty());
     }
 
@@ -359,7 +379,7 @@ mod tests {
     fn close_yes_signals_targets_in_order_and_skips_protected_missing() {
         let src = FakeSource(procs());
         let sig = FakeSignaller::new();
-        close(&src, &sig, claude_filter(), &[70, 999], true, 100).unwrap();
+        close(&src, &sig, claude_filter(), &[70, 999], false, true, 100).unwrap();
         // largest first; pid 70 via filter+pid deduped; protected 50 + missing 999 skipped
         assert_eq!(sig.signalled(), vec![60, 70]);
     }
@@ -368,8 +388,22 @@ mod tests {
     fn close_nothing_to_close_sends_nothing() {
         let src = FakeSource(vec![proc_(100, 1, "reap", 1, 0)]);
         let sig = FakeSignaller::new();
-        close(&src, &sig, claude_filter(), &[999], true, 100).unwrap();
+        close(&src, &sig, claude_filter(), &[999], false, true, 100).unwrap();
         assert!(sig.signalled().is_empty());
+    }
+
+    #[test]
+    fn close_tree_signals_descendants_before_their_root() {
+        let src = FakeSource(vec![
+            proc_(100, 1, "reap", 1, 0),
+            proc_(60, 1, "claude", 200, 9_000),
+            proc_(61, 60, "cargo", 300, 60),
+            proc_(62, 1, "claude", 100, 9_000),
+        ]);
+        let sig = FakeSignaller::new();
+        close(&src, &sig, claude_filter(), &[], true, true, 100).unwrap();
+        // Roots by RSS: 60 then 62. Child 61 goes before its root 60.
+        assert_eq!(sig.signalled(), vec![61, 60, 62]);
     }
 
     #[test]

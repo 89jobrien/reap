@@ -132,6 +132,32 @@ impl<'a> Lineage<'a> {
         }
         None
     }
+
+    /// `pid` and its ancestors, nearest first. Stops at init and on cycles.
+    pub fn ancestors(&self, pid: u32) -> Vec<u32> {
+        let mut out = vec![pid];
+        let mut cur = pid;
+        for _ in 0..64 {
+            match self.get(cur) {
+                Some(p) if p.ppid > 1 && !out.contains(&p.ppid) => {
+                    out.push(p.ppid);
+                    cur = p.ppid;
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
+    /// Processes whose parent is init or missing from the snapshot.
+    /// Kept as the hook for a future `--orphans` flag; no CLI consumer yet.
+    #[allow(dead_code)]
+    pub fn orphans(&self) -> Vec<&'a Proc> {
+        self.procs
+            .iter()
+            .filter(|p| p.pid != 1 && (p.ppid <= 1 || !self.by_pid.contains_key(&p.ppid)))
+            .collect()
+    }
 }
 
 /// Matching processes, largest resident memory first.
@@ -179,63 +205,75 @@ pub fn select_tree<'a>(lineage: &Lineage<'a>, filter: &Filter) -> Vec<Subtree<'a
 /// What a close would do, before any signal is sent.
 #[derive(Debug)]
 pub struct ClosePlan<'a> {
-    /// Processes that will be signalled, largest first.
-    pub targets: Vec<&'a Proc>,
-    /// Matched processes refused because they are reap or one of its ancestors.
+    /// Direct matches, largest resident memory first.
+    pub roots: Vec<Subtree<'a>>,
+    /// Processes refused because they are reap or one of its ancestors.
     pub protected: Vec<&'a Proc>,
     /// Explicit PIDs that do not appear in the process table.
     pub missing: Vec<u32>,
 }
 
-/// Plans a close. A process is a target if it matches `filter` or its PID is
-/// in `pids`. Protected processes are never targets.
+/// Plans a close. A process is a root if it matches `filter` or its PID is in
+/// `pids`. With `cascade`, every descendant of a root is included too.
+/// Reap and its ancestors are never targets.
 pub fn plan_close<'a>(
-    procs: &'a [Proc],
+    lineage: &Lineage<'a>,
     filter: Option<&Filter>,
     pids: &[u32],
     self_pid: u32,
+    cascade: bool,
 ) -> ClosePlan<'a> {
-    let protected = protected_set(procs, self_pid);
+    let protected = lineage.ancestors(self_pid);
 
-    let mut matched: Vec<&Proc> = procs
+    let mut matched: Vec<&Proc> = lineage
+        .procs
         .iter()
         .filter(|p| pids.contains(&p.pid) || filter.is_some_and(|f| f.matches(p)))
         .collect();
     matched.sort_by_key(|a| std::cmp::Reverse(a.rss_kb));
 
-    let (protected_hits, targets): (Vec<&Proc>, Vec<&Proc>) = matched
+    let (mut protected_hits, roots): (Vec<&Proc>, Vec<&Proc>) = matched
         .into_iter()
         .partition(|p| protected.contains(&p.pid));
+
+    let mut subtrees = if cascade {
+        forest(lineage, &roots)
+    } else {
+        roots
+            .into_iter()
+            .map(|root| Subtree {
+                root,
+                descendants: Vec::new(),
+            })
+            .collect()
+    };
+
+    if cascade {
+        for subtree in &mut subtrees {
+            let descendants = std::mem::take(&mut subtree.descendants);
+            let mut kept = Vec::with_capacity(descendants.len());
+            for d in descendants {
+                if protected.contains(&d.pid) {
+                    protected_hits.push(d);
+                } else {
+                    kept.push(d);
+                }
+            }
+            subtree.descendants = kept;
+        }
+    }
 
     let missing = pids
         .iter()
         .copied()
-        .filter(|pid| !procs.iter().any(|p| p.pid == *pid))
+        .filter(|pid| lineage.get(*pid).is_none())
         .collect();
 
     ClosePlan {
-        targets,
+        roots: subtrees,
         protected: protected_hits,
         missing,
     }
-}
-
-/// `self_pid` and its ancestors. Closing any of them would kill the session
-/// that is running reap.
-pub fn protected_set(procs: &[Proc], self_pid: u32) -> Vec<u32> {
-    let parents: HashMap<u32, u32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
-    let mut out = vec![self_pid];
-    let mut cur = self_pid;
-    for _ in 0..64 {
-        match parents.get(&cur) {
-            Some(&ppid) if ppid > 1 && !out.contains(&ppid) => {
-                out.push(ppid);
-                cur = ppid;
-            }
-            _ => break,
-        }
-    }
-    out
 }
 
 /// Parses durations like 90s, 30m, 12h, 3d. A bare number means seconds.
@@ -293,14 +331,14 @@ mod tests {
             proc_(60, 1, "claude", 200, 9_000),
             proc_(70, 1, "rust-analyzer", 100, 9_000),
         ];
+        let lineage = Lineage::new(&procs);
         let f = Filter {
             kind: Some(Kind::Claude),
             min_age_secs: 0,
         };
-        let plan = plan_close(&procs, Some(&f), &[70, 999], 100);
-
-        let targets: Vec<u32> = plan.targets.iter().map(|p| p.pid).collect();
-        assert_eq!(targets, vec![60, 70]);
+        let plan = plan_close(&lineage, Some(&f), &[70, 999], 100, false);
+        let roots: Vec<u32> = plan.roots.iter().map(|s| s.root.pid).collect();
+        assert_eq!(roots, vec![60, 70]);
         let protected: Vec<u32> = plan.protected.iter().map(|p| p.pid).collect();
         assert_eq!(protected, vec![50]);
         assert_eq!(plan.missing, vec![999]);
@@ -382,5 +420,72 @@ mod tests {
         let lineage = Lineage::new(&procs);
         let p = lineage.get(10).unwrap();
         assert_eq!(forest(&lineage, &[p, p]).len(), 1);
+    }
+
+    #[test]
+    fn lineage_ancestors_stop_at_init() {
+        let procs = vec![
+            proc_(1, 0, "launchd", 1, 0),
+            proc_(10, 1, "claude", 1, 0),
+            proc_(20, 10, "cargo", 1, 0),
+            proc_(30, 20, "reap", 1, 0),
+        ];
+        let lineage = Lineage::new(&procs);
+        assert_eq!(lineage.ancestors(30), vec![30, 20, 10]);
+    }
+
+    #[test]
+    fn lineage_ancestors_survive_a_parent_cycle() {
+        let procs = vec![proc_(2, 3, "a", 1, 0), proc_(3, 2, "b", 1, 0)];
+        let lineage = Lineage::new(&procs);
+        assert_eq!(lineage.ancestors(2), vec![2, 3]);
+    }
+
+    #[test]
+    fn lineage_orphans_are_init_or_missing_parents() {
+        let procs = vec![
+            proc_(1, 0, "launchd", 1, 0),
+            proc_(10, 1, "claude", 1, 0),
+            proc_(11, 10, "cargo", 1, 0),
+            proc_(12, 999, "detached", 1, 0),
+        ];
+        let lineage = Lineage::new(&procs);
+        let ids: Vec<u32> = lineage.orphans().iter().map(|p| p.pid).collect();
+        assert_eq!(ids, vec![10, 12]);
+    }
+
+    #[test]
+    fn plan_cascade_includes_descendants_and_ignores_the_filter() {
+        let procs = vec![
+            proc_(10, 1, "claude", 200, 9_000),
+            proc_(11, 10, "cargo", 300, 60),
+        ];
+        let lineage = Lineage::new(&procs);
+        let f = Filter {
+            kind: Some(Kind::Claude),
+            min_age_secs: 3_600,
+        };
+
+        let flat = plan_close(&lineage, Some(&f), &[], 1, false);
+        assert_eq!(flat.roots.len(), 1);
+        assert!(flat.roots[0].descendants.is_empty());
+
+        let tree = plan_close(&lineage, Some(&f), &[], 1, true);
+        assert_eq!(tree.roots.len(), 1);
+        let ids: Vec<u32> = tree.roots[0].descendants.iter().map(|p| p.pid).collect();
+        assert_eq!(ids, vec![11]);
+    }
+
+    #[test]
+    fn plan_pid_roots_cascade_too() {
+        let procs = vec![
+            proc_(10, 1, "claude", 200, 0),
+            proc_(11, 10, "node", 300, 0),
+        ];
+        let lineage = Lineage::new(&procs);
+        let plan = plan_close(&lineage, None, &[10], 1, true);
+        assert_eq!(plan.roots[0].root.pid, 10);
+        let ids: Vec<u32> = plan.roots[0].descendants.iter().map(|p| p.pid).collect();
+        assert_eq!(ids, vec![11]);
     }
 }
