@@ -42,9 +42,11 @@ pub trait ProcessSource {
     fn snapshot(&self) -> Result<Vec<Proc>, String>;
 }
 
-/// Port: how a process is asked to exit.
+/// Port: how a set of processes is asked to exit.
 pub trait Signaller {
-    fn terminate(&self, pid: u32) -> Result<(), String>;
+    /// Sends SIGTERM to every PID, waits one grace window, then SIGKILLs survivors.
+    /// Returns one result per input PID, in input order.
+    fn terminate_all(&self, pids: &[u32]) -> Vec<(u32, Result<(), String>)>;
 }
 
 /// Category and minimum-age selection. `kind: None` matches every category.

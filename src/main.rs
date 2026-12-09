@@ -170,10 +170,11 @@ fn close(
         return Ok(());
     }
 
-    for p in &plan.targets {
-        match signaller.terminate(p.pid) {
-            Ok(()) => println!("closed {}", p.pid),
-            Err(e) => eprintln!("failed {}: {e}", p.pid),
+    let pids: Vec<u32> = plan.targets.iter().map(|p| p.pid).collect();
+    for (pid, result) in signaller.terminate_all(&pids) {
+        match result {
+            Ok(()) => println!("closed {pid}"),
+            Err(e) => eprintln!("failed {pid}: {e}"),
         }
     }
     Ok(())
@@ -304,9 +305,9 @@ mod tests {
     }
 
     impl Signaller for FakeSignaller {
-        fn terminate(&self, pid: u32) -> Result<(), String> {
-            self.signalled.borrow_mut().push(pid);
-            Ok(())
+        fn terminate_all(&self, pids: &[u32]) -> Vec<(u32, Result<(), String>)> {
+            self.signalled.borrow_mut().extend_from_slice(pids);
+            pids.iter().map(|&pid| (pid, Ok(()))).collect()
         }
     }
 

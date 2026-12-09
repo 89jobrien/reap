@@ -17,21 +17,36 @@ impl Default for KillSignaller {
 }
 
 impl Signaller for KillSignaller {
-    fn terminate(&self, pid: u32) -> Result<(), String> {
-        send(pid, "TERM")?;
+    fn terminate_all(&self, pids: &[u32]) -> Vec<(u32, Result<(), String>)> {
+        let mut outcomes: Vec<Result<(), String>> =
+            pids.iter().map(|&pid| send(pid, "TERM")).collect();
+
         let deadline = Instant::now() + self.grace;
         while Instant::now() < deadline {
-            if !alive(pid) {
-                return Ok(());
+            let any_alive = pids
+                .iter()
+                .zip(outcomes.iter())
+                .any(|(&pid, res)| res.is_ok() && alive(pid));
+            if !any_alive {
+                break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        send(pid, "KILL")?;
-        if alive(pid) {
-            Err(format!("pid {pid} still alive after SIGKILL"))
-        } else {
-            Ok(())
+
+        for (&pid, res) in pids.iter().zip(outcomes.iter_mut()) {
+            if res.is_err() || !alive(pid) {
+                continue;
+            }
+            *res = send(pid, "KILL").and_then(|()| {
+                if alive(pid) {
+                    Err(format!("pid {pid} still alive after SIGKILL"))
+                } else {
+                    Ok(())
+                }
+            });
         }
+
+        pids.iter().copied().zip(outcomes).collect()
     }
 }
 
@@ -54,11 +69,62 @@ fn is_no_such_process(stderr: &[u8]) -> bool {
     s.contains("no such process") || s.contains("no such pid")
 }
 
+/// True when `pid` exists and is not a zombie awaiting its parent.
 fn alive(pid: u32) -> bool {
-    Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let out = match Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+    {
+        Ok(out) => out,
+        Err(_) => return false,
+    };
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_batch_is_a_no_op() {
+        let signaller = KillSignaller {
+            grace: Duration::from_millis(1),
+        };
+        assert!(signaller.terminate_all(&[]).is_empty());
+    }
+
+    #[test]
+    fn terminates_a_sleeping_child() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let signaller = KillSignaller {
+            grace: Duration::from_secs(3),
+        };
+        let results = signaller.terminate_all(&[pid]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, pid);
+        assert!(results[0].1.is_ok(), "{:?}", results[0].1);
+        // sleep dies on SIGTERM; its zombie is reaped here.
+        assert!(!child.wait().expect("wait").success());
+    }
+
+    #[test]
+    fn zombie_pid_reports_ok() {
+        let mut child = Command::new("sleep").arg("0").spawn().expect("spawn sleep");
+        let pid = child.id();
+        // Let the child exit; it stays a zombie under this test until reaped,
+        // so the PID cannot be reused while we signal it.
+        std::thread::sleep(Duration::from_millis(200));
+        let signaller = KillSignaller {
+            grace: Duration::from_millis(10),
+        };
+        let results = signaller.terminate_all(&[pid]);
+        assert!(results[0].1.is_ok());
+        let _ = child.wait();
+    }
 }
