@@ -1,7 +1,7 @@
 //! Pure selection and policy. No I/O: process data arrives through the ports
 //! defined here, and the infra layer implements them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Categories of process reap knows how to close.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,11 +64,114 @@ impl Filter {
     }
 }
 
+/// Indexed parent/child view over one process snapshot.
+pub struct Lineage<'a> {
+    procs: &'a [Proc],
+    by_pid: HashMap<u32, usize>,
+    children: HashMap<u32, Vec<usize>>,
+}
+
+impl<'a> Lineage<'a> {
+    pub fn new(procs: &'a [Proc]) -> Self {
+        let by_pid = procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
+        let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (i, p) in procs.iter().enumerate() {
+            children.entry(p.ppid).or_default().push(i);
+        }
+        Self {
+            procs,
+            by_pid,
+            children,
+        }
+    }
+
+    pub fn get(&self, pid: u32) -> Option<&'a Proc> {
+        self.by_pid.get(&pid).map(|&i| &self.procs[i])
+    }
+
+    pub fn children(&self, pid: u32) -> impl Iterator<Item = &'a Proc> + '_ {
+        let procs = self.procs;
+        self.children
+            .get(&pid)
+            .into_iter()
+            .flatten()
+            .map(move |&i| &procs[i])
+    }
+
+    /// Every descendant of `pid`, parents before children. Cycle-safe.
+    pub fn descendants(&self, pid: u32) -> Vec<&'a Proc> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::from([pid]);
+        self.walk_descendants(pid, &mut seen, &mut out);
+        out
+    }
+
+    fn walk_descendants(&self, pid: u32, seen: &mut HashSet<u32>, out: &mut Vec<&'a Proc>) {
+        for child in self.children(pid) {
+            if seen.insert(child.pid) {
+                out.push(child);
+                self.walk_descendants(child.pid, seen, out);
+            }
+        }
+    }
+
+    /// Closest ancestor of `pid` that is in `roots`.
+    fn nearest_root(&self, pid: u32, roots: &HashSet<u32>) -> Option<u32> {
+        let mut cur = pid;
+        for _ in 0..64 {
+            let parent = self.get(cur)?.ppid;
+            if roots.contains(&parent) {
+                return Some(parent);
+            }
+            if parent <= 1 {
+                return None;
+            }
+            cur = parent;
+        }
+        None
+    }
+}
+
 /// Matching processes, largest resident memory first.
-pub fn select<'a>(procs: &'a [Proc], filter: &Filter) -> Vec<&'a Proc> {
-    let mut out: Vec<&Proc> = procs.iter().filter(|p| filter.matches(p)).collect();
+pub fn select<'a>(lineage: &Lineage<'a>, filter: &Filter) -> Vec<&'a Proc> {
+    let mut out: Vec<&Proc> = lineage.procs.iter().filter(|p| filter.matches(p)).collect();
     out.sort_by_key(|a| std::cmp::Reverse(a.rss_kb));
     out
+}
+
+/// One matched process and the processes assigned to it.
+#[derive(Debug)]
+pub struct Subtree<'a> {
+    pub root: &'a Proc,
+    /// Parents before children. A process that is itself a match is not repeated.
+    pub descendants: Vec<&'a Proc>,
+}
+
+/// Groups matches into subtrees. Each process belongs to its nearest matched
+/// ancestor; a match always starts its own subtree.
+pub fn forest<'a>(lineage: &Lineage<'a>, matched: &[&'a Proc]) -> Vec<Subtree<'a>> {
+    let roots: HashSet<u32> = matched.iter().map(|p| p.pid).collect();
+    let mut emitted: HashSet<u32> = HashSet::new();
+    let mut out = Vec::new();
+    for &root in matched {
+        if !emitted.insert(root.pid) {
+            continue;
+        }
+        let descendants = lineage
+            .descendants(root.pid)
+            .into_iter()
+            .filter(|d| {
+                !roots.contains(&d.pid) && lineage.nearest_root(d.pid, &roots) == Some(root.pid)
+            })
+            .collect();
+        out.push(Subtree { root, descendants });
+    }
+    out
+}
+
+/// Matching processes grouped into display subtrees.
+pub fn select_tree<'a>(lineage: &Lineage<'a>, filter: &Filter) -> Vec<Subtree<'a>> {
+    forest(lineage, &select(lineage, filter))
 }
 
 /// What a close would do, before any signal is sent.
@@ -170,11 +273,12 @@ mod tests {
             proc_(2, 1, "claude", 10, 60),
             proc_(3, 1, "cargo", 10, 100_000),
         ];
+        let lineage = Lineage::new(&procs);
         let f = Filter {
             kind: Some(Kind::Claude),
             min_age_secs: 3_600,
         };
-        let ids: Vec<u32> = select(&procs, &f).iter().map(|p| p.pid).collect();
+        let ids: Vec<u32> = select(&lineage, &f).iter().map(|p| p.pid).collect();
         assert_eq!(ids, vec![1]);
     }
 
@@ -210,5 +314,71 @@ mod tests {
         assert!(parse_duration("18446744073709551616").is_err());
         assert!(parse_duration("18446744073709551615d").is_err());
         assert_eq!(parse_duration("18446744073709551615"), Ok(u64::MAX));
+    }
+
+    #[test]
+    fn lineage_children_follow_snapshot_order() {
+        let procs = vec![
+            proc_(1, 0, "launchd", 1, 0),
+            proc_(10, 1, "claude", 1, 0),
+            proc_(11, 10, "cargo", 1, 0),
+            proc_(12, 10, "rust-analyzer", 1, 0),
+        ];
+        let lineage = Lineage::new(&procs);
+        assert_eq!(lineage.get(10).map(|p| p.pid), Some(10));
+        assert_eq!(
+            lineage.children(10).map(|p| p.pid).collect::<Vec<_>>(),
+            vec![11, 12]
+        );
+        assert!(lineage.get(99).is_none());
+    }
+
+    #[test]
+    fn lineage_descendants_are_parents_before_children() {
+        let procs = vec![
+            proc_(1, 0, "launchd", 1, 0),
+            proc_(10, 1, "claude", 1, 0),
+            proc_(11, 10, "cargo", 1, 0),
+            proc_(12, 11, "rustc", 1, 0),
+            proc_(13, 10, "rust-analyzer", 1, 0),
+        ];
+        let lineage = Lineage::new(&procs);
+        let ids: Vec<u32> = lineage.descendants(10).iter().map(|p| p.pid).collect();
+        assert_eq!(ids, vec![11, 12, 13]);
+    }
+
+    #[test]
+    fn lineage_descendants_survive_a_parent_cycle() {
+        let procs = vec![proc_(2, 3, "a", 1, 0), proc_(3, 2, "b", 1, 0)];
+        let lineage = Lineage::new(&procs);
+        let ids: Vec<u32> = lineage.descendants(2).iter().map(|p| p.pid).collect();
+        assert_eq!(ids, vec![3]);
+    }
+
+    #[test]
+    fn forest_assigns_each_process_to_its_nearest_match() {
+        let procs = vec![
+            proc_(10, 1, "claude", 200, 0),
+            proc_(11, 10, "cargo", 100, 0),
+            proc_(12, 11, "rustc", 50, 0),
+            proc_(13, 10, "claude", 150, 0),
+        ];
+        let lineage = Lineage::new(&procs);
+        let matched = vec![lineage.get(10).unwrap(), lineage.get(13).unwrap()];
+        let subtrees = forest(&lineage, &matched);
+        assert_eq!(subtrees.len(), 2);
+        assert_eq!(subtrees[0].root.pid, 10);
+        let first: Vec<u32> = subtrees[0].descendants.iter().map(|p| p.pid).collect();
+        assert_eq!(first, vec![11, 12]);
+        assert_eq!(subtrees[1].root.pid, 13);
+        assert!(subtrees[1].descendants.is_empty());
+    }
+
+    #[test]
+    fn forest_emits_a_duplicate_match_once() {
+        let procs = vec![proc_(10, 1, "claude", 1, 0)];
+        let lineage = Lineage::new(&procs);
+        let p = lineage.get(10).unwrap();
+        assert_eq!(forest(&lineage, &[p, p]).len(), 1);
     }
 }

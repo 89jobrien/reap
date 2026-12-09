@@ -5,9 +5,13 @@ mod domain;
 mod infra;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use domain::{Filter, Kind, Proc, ProcessSource, Signaller, parse_duration, plan_close, select};
+use domain::{
+    Filter, Kind, Lineage, Proc, ProcessSource, Signaller, Subtree, parse_duration, plan_close,
+    select, select_tree,
+};
 use infra::kill::KillSignaller;
 use infra::ps::PsSource;
+use std::collections::HashSet;
 
 /// List and close memory-hungry dev processes.
 #[derive(Parser)]
@@ -27,6 +31,9 @@ enum Cmd {
         /// Only processes running at least this long (e.g. 12h, 3d, 90m).
         #[arg(long)]
         older_than: Option<String>,
+        /// Show matches as trees with their descendants.
+        #[arg(long)]
+        tree: bool,
     },
     /// Close matching processes (SIGTERM, then SIGKILL after 3s).
     /// Dry run unless --yes is passed.
@@ -73,9 +80,11 @@ fn main() {
     let signaller = KillSignaller::default();
 
     let result = match cli.cmd {
-        Cmd::List { kind, older_than } => {
-            filter_from(kind, older_than.as_deref()).and_then(|f| list(&source, f))
-        }
+        Cmd::List {
+            kind,
+            older_than,
+            tree,
+        } => filter_from(kind, older_than.as_deref()).and_then(|f| list(&source, f, tree)),
         Cmd::Close {
             kind,
             older_than,
@@ -104,9 +113,20 @@ fn filter_from(kind: Option<KindArg>, older_than: Option<&str>) -> Result<Filter
     })
 }
 
-fn list(source: &dyn ProcessSource, filter: Filter) -> Result<(), String> {
+fn list(source: &dyn ProcessSource, filter: Filter, tree: bool) -> Result<(), String> {
     let procs = source.snapshot()?;
-    let selected = select(&procs, &filter);
+    let lineage = Lineage::new(&procs);
+    if tree {
+        let forest = select_tree(&lineage, &filter);
+        if forest.is_empty() {
+            println!("no matching processes");
+            return Ok(());
+        }
+        print!("{}", render_tree(&lineage, &forest));
+        print_total(&flatten(&forest), "total");
+        return Ok(());
+    }
+    let selected = select(&lineage, &filter);
     if selected.is_empty() {
         println!("no matching processes");
         return Ok(());
@@ -175,28 +195,83 @@ fn humanize(secs: u64) -> String {
     }
 }
 
-fn print_table(procs: &[&Proc]) {
-    println!(
+fn render_row(p: &Proc) -> String {
+    let kind = match p.category() {
+        Some(Kind::Claude) => "claude",
+        Some(Kind::RustAnalyzer) => "rust-analyzer",
+        Some(Kind::Cargo) => "cargo",
+        None => "-",
+    };
+    let args: String = p.args.chars().take(70).collect();
+    format!(
+        "{:>7}  {:>6}  {:>6}  {:<13}  {}",
+        p.pid,
+        humanize(p.age_secs),
+        p.rss_kb / 1024,
+        kind,
+        args
+    )
+}
+
+fn table_header() -> String {
+    format!(
         "{:>7}  {:>6}  {:>6}  {:<13}  ARGS",
         "PID", "AGE", "RSS_MB", "KIND"
-    );
+    )
+}
+
+fn print_table(procs: &[&Proc]) {
+    println!("{}", table_header());
     for p in procs {
-        let kind = match p.category() {
-            Some(Kind::Claude) => "claude",
-            Some(Kind::RustAnalyzer) => "rust-analyzer",
-            Some(Kind::Cargo) => "cargo",
-            None => "-",
-        };
-        let args: String = p.args.chars().take(70).collect();
-        println!(
-            "{:>7}  {:>6}  {:>6}  {:<13}  {}",
-            p.pid,
-            humanize(p.age_secs),
-            p.rss_kb / 1024,
-            kind,
-            args
-        );
+        println!("{}", render_row(p));
     }
+}
+
+fn render_tree(lineage: &Lineage, forest: &[Subtree]) -> String {
+    let mut out = table_header();
+    out.push('\n');
+    for subtree in forest {
+        out.push_str(&render_row(subtree.root));
+        out.push('\n');
+        let included: HashSet<u32> = std::iter::once(subtree.root.pid)
+            .chain(subtree.descendants.iter().map(|p| p.pid))
+            .collect();
+        render_children(lineage, &included, subtree.root.pid, "", &mut out);
+    }
+    out
+}
+
+fn render_children(
+    lineage: &Lineage,
+    included: &HashSet<u32>,
+    pid: u32,
+    prefix: &str,
+    out: &mut String,
+) {
+    let mut kids: Vec<&Proc> = lineage
+        .children(pid)
+        .filter(|c| included.contains(&c.pid))
+        .collect();
+    kids.sort_by_key(|c| std::cmp::Reverse(c.rss_kb));
+    for (i, kid) in kids.iter().enumerate() {
+        let last = i + 1 == kids.len();
+        let branch = if last { "└─ " } else { "├─ " };
+        out.push_str(prefix);
+        out.push_str(branch);
+        out.push_str(&render_row(kid));
+        out.push('\n');
+        let next = format!("{prefix}{}", if last { "   " } else { "│  " });
+        render_children(lineage, included, kid.pid, &next, out);
+    }
+}
+
+fn flatten<'a>(forest: &[Subtree<'a>]) -> Vec<&'a Proc> {
+    let mut out = Vec::new();
+    for subtree in forest {
+        out.push(subtree.root);
+        out.extend_from_slice(&subtree.descendants);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -294,5 +369,50 @@ mod tests {
         let sig = FakeSignaller::new();
         close(&src, &sig, claude_filter(), &[999], true, 100).unwrap();
         assert!(sig.signalled().is_empty());
+    }
+
+    #[test]
+    fn render_tree_draws_connectors_for_included_children() {
+        let procs = vec![
+            proc_(10, 1, "claude", 2_000, 9_000),
+            proc_(11, 10, "rust-analyzer", 3_000, 9_000),
+            proc_(12, 11, "rust-analyzer-proc-macro-srv", 500, 9_000),
+            proc_(13, 10, "cargo", 1_000, 9_000),
+        ];
+        let lineage = Lineage::new(&procs);
+        let filter = Filter {
+            kind: Some(Kind::Claude),
+            min_age_secs: 0,
+        };
+        let forest = select_tree(&lineage, &filter);
+        let rendered = render_tree(&lineage, &forest);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert!(lines[0].contains("PID"));
+        assert!(lines[1].starts_with("     10"), "{:?}", lines[1]);
+        // 11 has the larger RSS so it is the first child; 12 hangs below it.
+        assert!(lines[2].starts_with("├─ "), "{:?}", lines[2]);
+        assert!(lines[3].starts_with("│  └─ "), "{:?}", lines[3]);
+        assert!(lines[4].starts_with("└─ "), "{:?}", lines[4]);
+    }
+
+    #[test]
+    fn render_tree_does_not_repeat_nested_roots() {
+        let procs = vec![
+            proc_(10, 1, "claude", 2_000, 9_000),
+            proc_(11, 10, "node", 3_000, 9_000),
+            proc_(13, 10, "cargo", 1_000, 9_000),
+        ];
+        let lineage = Lineage::new(&procs);
+        let filter = Filter::default();
+        let forest = select_tree(&lineage, &filter);
+        assert_eq!(forest.len(), 2);
+        assert_eq!(forest[0].root.pid, 10);
+        let first: Vec<u32> = forest[0].descendants.iter().map(|p| p.pid).collect();
+        assert_eq!(first, vec![11]);
+        assert_eq!(forest[1].root.pid, 13);
+        let rendered = render_tree(&lineage, &forest);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(rendered.matches(" 13 ").count(), 1, "{rendered}");
+        assert!(lines[3].starts_with("     13"), "{:?}", lines[3]);
     }
 }
