@@ -6,8 +6,8 @@ mod infra;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use domain::{
-    ClosePlan, Filter, Kind, Lineage, Proc, ProcessSource, Signaller, Subtree, parse_duration,
-    plan_close, select, select_tree,
+    Filter, Kind, Lineage, Proc, ProcessSource, Signaller, Subtree, parse_duration, plan_close,
+    select, select_tree,
 };
 use infra::kill::KillSignaller;
 use infra::ps::PsSource;
@@ -181,7 +181,7 @@ fn close(
         return Ok(());
     }
 
-    for outcome in signaller.terminate_all(&close_order(&plan)) {
+    for outcome in signaller.terminate_all(&plan.signal_order()) {
         match outcome.result {
             Ok(()) => println!("closed {}", outcome.pid),
             Err(e) => eprintln!("{e}"),
@@ -283,16 +283,6 @@ fn flatten<'a>(forest: &[Subtree<'a>]) -> Vec<&'a Proc> {
         out.extend_from_slice(&subtree.descendants);
     }
     out
-}
-
-/// Signal order: every descendant before its root, roots in plan order.
-fn close_order(plan: &ClosePlan) -> Vec<u32> {
-    let mut pids = Vec::new();
-    for subtree in &plan.roots {
-        pids.extend(subtree.descendants.iter().rev().map(|p| p.pid));
-        pids.push(subtree.root.pid);
-    }
-    pids
 }
 
 #[cfg(test)]

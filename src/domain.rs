@@ -242,6 +242,18 @@ pub struct ClosePlan<'a> {
     pub missing: Vec<u32>,
 }
 
+impl<'a> ClosePlan<'a> {
+    /// Signal order: every descendant before its root, roots in plan order.
+    pub fn signal_order(&self) -> Vec<u32> {
+        let mut pids = Vec::new();
+        for subtree in &self.roots {
+            pids.extend(subtree.descendants.iter().rev().map(|p| p.pid));
+            pids.push(subtree.root.pid);
+        }
+        pids
+    }
+}
+
 /// Plans a close. A process is a root if it matches `filter` or its PID is in
 /// `pids`. With `cascade`, every descendant of a root is included too.
 /// Reap and its ancestors are never targets.
@@ -516,5 +528,23 @@ mod tests {
         assert_eq!(plan.roots[0].root.pid, 10);
         let ids: Vec<u32> = plan.roots[0].descendants.iter().map(|p| p.pid).collect();
         assert_eq!(ids, vec![11]);
+    }
+
+    #[test]
+    fn signal_order_is_leaves_first() {
+        let procs = vec![
+            proc_(10, 1, "claude", 200, 0),
+            proc_(11, 10, "cargo", 100, 0),
+            proc_(12, 11, "rustc", 50, 0),
+            proc_(20, 1, "claude", 300, 0),
+        ];
+        let lineage = Lineage::new(&procs);
+        let f = Filter {
+            kind: Some(Kind::Claude),
+            min_age_secs: 0,
+        };
+        let plan = plan_close(&lineage, Some(&f), &[], 1, true);
+        // Roots by RSS: 20, then 10; 10's descendants are signalled in reverse.
+        assert_eq!(plan.signal_order(), vec![20, 12, 11, 10]);
     }
 }
