@@ -5,14 +5,18 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub struct KillSignaller {
-    pub grace: Duration,
+    grace: Duration,
+}
+
+impl KillSignaller {
+    pub fn new(grace: Duration) -> Self {
+        Self { grace }
+    }
 }
 
 impl Default for KillSignaller {
     fn default() -> Self {
-        Self {
-            grace: Duration::from_secs(3),
-        }
+        Self::new(Duration::from_secs(3))
     }
 }
 
@@ -102,9 +106,7 @@ mod tests {
 
     #[test]
     fn empty_batch_is_a_no_op() {
-        let signaller = KillSignaller {
-            grace: Duration::from_millis(1),
-        };
+        let signaller = KillSignaller::new(Duration::from_millis(1));
         assert!(signaller.terminate_all(&[]).is_empty());
     }
 
@@ -115,9 +117,7 @@ mod tests {
             .spawn()
             .expect("spawn sleep");
         let pid = child.id();
-        let signaller = KillSignaller {
-            grace: Duration::from_secs(3),
-        };
+        let signaller = KillSignaller::new(Duration::from_secs(3));
         let results = signaller.terminate_all(&[pid]);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].pid, pid);
@@ -133,9 +133,7 @@ mod tests {
         // Let the child exit; it stays a zombie under this test until reaped,
         // so the PID cannot be reused while we signal it.
         std::thread::sleep(Duration::from_millis(200));
-        let signaller = KillSignaller {
-            grace: Duration::from_millis(10),
-        };
+        let signaller = KillSignaller::new(Duration::from_millis(10));
         let results = signaller.terminate_all(&[pid]);
         assert!(results[0].result.is_ok());
         let _ = child.wait();
