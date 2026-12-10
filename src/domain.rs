@@ -574,6 +574,9 @@ mod tests {
                     assert!(seen.insert(d.pid), "pid {} assigned twice", d.pid);
                 }
             }
+            let root_ids: HashSet<u32> = subtrees.iter().map(|s| s.root.pid).collect();
+            let matched_ids: HashSet<u32> = matched.iter().map(|p| p.pid).collect();
+            assert_eq!(root_ids, matched_ids);
         }
     }
 
@@ -583,5 +586,61 @@ mod tests {
             assert_eq!(parse_duration(&n.to_string()), Ok(n));
             assert_eq!(parse_duration(&format!("{n}s")), Ok(n));
         }
+    }
+
+    #[test]
+    fn plan_never_targets_protected_on_generated_tables() {
+        let mut seed = 0x1234_5678_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        for _ in 0..200 {
+            let n = 2 + next() % 30;
+            let mut procs = Vec::new();
+            for pid in 1..=n {
+                let ppid = if pid == 1 { 0 } else { 1 + next() % (pid - 1) };
+                let kind = if next() % 3 == 0 { "claude" } else { "cargo" };
+                let rss = u64::from(next() % 500);
+                procs.push(proc_(pid, ppid, kind, rss, u64::from(next() % 100)));
+            }
+            let lineage = Lineage::new(&procs);
+            let self_pid = 1 + next() % n;
+            let protected = lineage.ancestors(self_pid);
+            let other = 1 + next() % n;
+            let plan = plan_close(&lineage, None, &[self_pid, other], self_pid, true);
+            for pid in plan.signal_order() {
+                assert!(!protected.contains(&pid), "protected pid {pid} planned");
+            }
+        }
+    }
+
+    #[test]
+    fn signal_order_lists_descendants_before_their_roots() {
+        let procs = vec![
+            proc_(10, 1, "claude", 200, 0),
+            proc_(11, 10, "cargo", 100, 0),
+            proc_(12, 11, "rustc", 50, 0),
+            proc_(20, 1, "claude", 300, 0),
+            proc_(21, 20, "cargo", 150, 0),
+        ];
+        let lineage = Lineage::new(&procs);
+        let f = Filter {
+            kind: Some(Kind::Claude),
+            min_age_secs: 0,
+        };
+        let plan = plan_close(&lineage, Some(&f), &[], 1, true);
+        let order = plan.signal_order();
+        // Roots by RSS: 20 then 10; each subtree's descendants are reversed.
+        assert_eq!(order, vec![21, 20, 12, 11, 10]);
+        let mut planned: Vec<u32> = Vec::new();
+        for subtree in &plan.roots {
+            planned.push(subtree.root.pid);
+            planned.extend(subtree.descendants.iter().map(|p| p.pid));
+        }
+        let mut sorted_order = order;
+        sorted_order.sort_unstable();
+        planned.sort_unstable();
+        assert_eq!(sorted_order, planned);
     }
 }
