@@ -159,4 +159,43 @@ mod tests {
         assert_eq!(rendered.matches(" 13 ").count(), 1, "{rendered}");
         assert!(lines[3].starts_with("     13"), "{:?}", lines[3]);
     }
+
+    #[test]
+    fn humanize_covers_all_units() {
+        assert_eq!(humanize(0), "0m");
+        assert_eq!(humanize(59), "0m");
+        assert_eq!(humanize(3_600), "1h0m");
+        assert_eq!(humanize(90_000), "1d1h");
+    }
+
+    #[test]
+    fn total_sums_kb_and_labels() {
+        let a = proc_(1, 0, "claude", 1_024, 0);
+        let b = proc_(2, 0, "cargo", 2_048, 0);
+        let rows = vec![&a, &b];
+        assert_eq!(total(&rows, "to free"), "2 processes, 3 MB to free");
+    }
+
+    #[test]
+    fn flatten_keeps_root_before_descendants() {
+        let root = proc_(1, 0, "claude", 1, 0);
+        let child = proc_(2, 1, "cargo", 1, 0);
+        let forest = vec![Subtree {
+            root: &root,
+            descendants: vec![&child],
+        }];
+        let ids: Vec<u32> = flatten(&forest).iter().map(|p| p.pid).collect();
+        assert_eq!(ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn processes_renders_header_and_one_row_per_process() {
+        let p = proc_(123, 1, "claude", 2_048, 3_723);
+        let rendered = processes(&[&p]);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("PID"));
+        assert!(lines[1].starts_with("    123"), "{:?}", lines[1]);
+        assert_eq!(processes(&[]).lines().count(), 1);
+    }
 }

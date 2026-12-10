@@ -643,4 +643,15 @@ mod tests {
         planned.sort_unstable();
         assert_eq!(sorted_order, planned);
     }
+
+    #[test]
+    fn filter_without_kind_requires_a_category() {
+        let procs = vec![proc_(1, 0, "claude", 10, 0), proc_(2, 1, "node", 10, 0)];
+        let lineage = Lineage::new(&procs);
+        let ids: Vec<u32> = select(&lineage, &Filter::default())
+            .iter()
+            .map(|p| p.pid)
+            .collect();
+        assert_eq!(ids, vec![1]);
+    }
 }

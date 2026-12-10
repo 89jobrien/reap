@@ -138,4 +138,11 @@ mod tests {
         assert!(results[0].result.is_ok());
         let _ = child.wait();
     }
+
+    #[test]
+    fn no_such_process_messages_are_recognized() {
+        assert!(is_no_such_process(b"kill: 123: No such process"));
+        assert!(is_no_such_process(b"kill: No such pid"));
+        assert!(!is_no_such_process(b"kill: Operation not permitted"));
+    }
 }

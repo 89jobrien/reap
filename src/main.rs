@@ -342,4 +342,12 @@ mod tests {
         let ids: Vec<u32> = selected.iter().map(|p| p.pid).collect();
         assert_eq!(ids, vec![10, 12]);
     }
+
+    #[test]
+    fn filter_from_maps_kind_and_duration() {
+        let f = filter_from(Some(KindArg::Claude), Some("12h")).unwrap();
+        assert_eq!(f.kind, Some(Kind::Claude));
+        assert_eq!(f.min_age_secs, 43_200);
+        assert!(filter_from(None, Some("nope")).is_err());
+    }
 }
