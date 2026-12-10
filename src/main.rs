@@ -118,7 +118,7 @@ fn filter_from(kind: Option<KindArg>, older_than: Option<&str>) -> Result<Filter
 }
 
 fn list(source: &dyn ProcessSource, filter: Filter, tree: bool) -> Result<(), String> {
-    let procs = source.snapshot()?;
+    let procs = source.snapshot().map_err(|e| e.to_string())?;
     let lineage = Lineage::new(&procs);
     if tree {
         let forest = select_tree(&lineage, &filter);
@@ -153,7 +153,7 @@ fn close(
         return Err("refusing to close everything: pass --kind, --older-than, or --pid".into());
     }
 
-    let procs = source.snapshot()?;
+    let procs = source.snapshot().map_err(|e| e.to_string())?;
     let lineage = Lineage::new(&procs);
     let plan = plan_close(&lineage, filter.as_ref(), pids, self_pid, tree);
 
@@ -181,10 +181,10 @@ fn close(
         return Ok(());
     }
 
-    for (pid, result) in signaller.terminate_all(&close_order(&plan)) {
-        match result {
-            Ok(()) => println!("closed {pid}"),
-            Err(e) => eprintln!("failed {pid}: {e}"),
+    for outcome in signaller.terminate_all(&close_order(&plan)) {
+        match outcome.result {
+            Ok(()) => println!("closed {}", outcome.pid),
+            Err(e) => eprintln!("{e}"),
         }
     }
     Ok(())
@@ -303,7 +303,7 @@ mod tests {
     struct FakeSource(Vec<Proc>);
 
     impl ProcessSource for FakeSource {
-        fn snapshot(&self) -> Result<Vec<Proc>, String> {
+        fn snapshot(&self) -> Result<Vec<Proc>, domain::Error> {
             Ok(self.0.clone())
         }
     }
@@ -325,9 +325,14 @@ mod tests {
     }
 
     impl Signaller for FakeSignaller {
-        fn terminate_all(&self, pids: &[u32]) -> Vec<(u32, Result<(), String>)> {
+        fn terminate_all(&self, pids: &[u32]) -> Vec<domain::SignalOutcome> {
             self.signalled.borrow_mut().extend_from_slice(pids);
-            pids.iter().map(|&pid| (pid, Ok(()))).collect()
+            pids.iter()
+                .map(|&pid| domain::SignalOutcome {
+                    pid,
+                    result: Ok(()),
+                })
+                .collect()
         }
     }
 

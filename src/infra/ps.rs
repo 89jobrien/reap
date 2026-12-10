@@ -1,18 +1,18 @@
 //! `ProcessSource` backed by `ps`.
 
-use crate::domain::{Proc, ProcessSource};
+use crate::domain::{Error, Proc, ProcessSource};
 use std::process::Command;
 
 pub struct PsSource;
 
 impl ProcessSource for PsSource {
-    fn snapshot(&self) -> Result<Vec<Proc>, String> {
+    fn snapshot(&self) -> Result<Vec<Proc>, Error> {
         let out = Command::new("ps")
             .args(["-Ao", "pid=,ppid=,rss=,etime=,args="])
             .output()
-            .map_err(|e| format!("failed to run ps: {e}"))?;
+            .map_err(|e| Error::Snapshot(format!("failed to run ps: {e}")))?;
         if !out.status.success() {
-            return Err("ps exited with an error".into());
+            return Err(Error::Snapshot("ps exited with an error".into()));
         }
         Ok(String::from_utf8_lossy(&out.stdout)
             .lines()

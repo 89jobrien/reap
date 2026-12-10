@@ -1,6 +1,6 @@
 //! `Signaller` backed by the `kill` command: SIGTERM, then SIGKILL after a grace period.
 
-use crate::domain::Signaller;
+use crate::domain::{Error, SignalOutcome, Signaller};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -17,8 +17,8 @@ impl Default for KillSignaller {
 }
 
 impl Signaller for KillSignaller {
-    fn terminate_all(&self, pids: &[u32]) -> Vec<(u32, Result<(), String>)> {
-        let mut outcomes: Vec<Result<(), String>> =
+    fn terminate_all(&self, pids: &[u32]) -> Vec<SignalOutcome> {
+        let mut outcomes: Vec<Result<(), Error>> =
             pids.iter().map(|&pid| send(pid, "TERM")).collect();
 
         let deadline = Instant::now() + self.grace;
@@ -39,27 +39,40 @@ impl Signaller for KillSignaller {
             }
             *res = send(pid, "KILL").and_then(|()| {
                 if alive(pid) {
-                    Err(format!("pid {pid} still alive after SIGKILL"))
+                    Err(Error::Signal {
+                        pid,
+                        reason: "still alive after SIGKILL".into(),
+                    })
                 } else {
                     Ok(())
                 }
             });
         }
 
-        pids.iter().copied().zip(outcomes).collect()
+        pids.iter()
+            .copied()
+            .zip(outcomes)
+            .map(|(pid, result)| SignalOutcome { pid, result })
+            .collect()
     }
 }
 
-fn send(pid: u32, sig: &str) -> Result<(), String> {
+fn send(pid: u32, sig: &str) -> Result<(), Error> {
     let out = Command::new("kill")
         .arg(format!("-{sig}"))
         .arg(pid.to_string())
         .output()
-        .map_err(|e| format!("failed to run kill: {e}"))?;
+        .map_err(|e| Error::Signal {
+            pid,
+            reason: format!("failed to run kill: {e}"),
+        })?;
     if out.status.success() || is_no_such_process(&out.stderr) {
         Ok(())
     } else {
-        Err(format!("kill -{sig} exited with {}", out.status))
+        Err(Error::Signal {
+            pid,
+            reason: format!("kill -{sig} exited with {}", out.status),
+        })
     }
 }
 
@@ -107,8 +120,8 @@ mod tests {
         };
         let results = signaller.terminate_all(&[pid]);
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].0, pid);
-        assert!(results[0].1.is_ok(), "{:?}", results[0].1);
+        assert_eq!(results[0].pid, pid);
+        assert!(results[0].result.is_ok(), "{:?}", results[0].result);
         // sleep dies on SIGTERM; its zombie is reaped here.
         assert!(!child.wait().expect("wait").success());
     }
@@ -124,7 +137,7 @@ mod tests {
             grace: Duration::from_millis(10),
         };
         let results = signaller.terminate_all(&[pid]);
-        assert!(results[0].1.is_ok());
+        assert!(results[0].result.is_ok());
         let _ = child.wait();
     }
 }

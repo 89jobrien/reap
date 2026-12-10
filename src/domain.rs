@@ -39,14 +39,43 @@ impl Proc {
 
 /// Port: where the process table comes from.
 pub trait ProcessSource {
-    fn snapshot(&self) -> Result<Vec<Proc>, String>;
+    /// A point-in-time view of every process. Parent PIDs may refer to
+    /// processes that have already exited or are absent from the table.
+    fn snapshot(&self) -> Result<Vec<Proc>, Error>;
+}
+
+/// Errors surfaced by the domain ports.
+#[derive(Debug)]
+pub enum Error {
+    /// The process table could not be read.
+    Snapshot(String),
+    /// A process could not be signalled.
+    Signal { pid: u32, reason: String },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Snapshot(reason) => write!(f, "failed to read process table: {reason}"),
+            Self::Signal { pid, reason } => write!(f, "failed to close pid {pid}: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// One process's outcome from a batched termination, in input order.
+#[derive(Debug)]
+pub struct SignalOutcome {
+    pub pid: u32,
+    pub result: Result<(), Error>,
 }
 
 /// Port: how a set of processes is asked to exit.
 pub trait Signaller {
     /// Sends SIGTERM to every PID, waits one grace window, then SIGKILLs survivors.
-    /// Returns one result per input PID, in input order.
-    fn terminate_all(&self, pids: &[u32]) -> Vec<(u32, Result<(), String>)>;
+    /// Returns one outcome per input PID, in input order.
+    fn terminate_all(&self, pids: &[u32]) -> Vec<SignalOutcome>;
 }
 
 /// Category and minimum-age selection. `kind: None` matches every category.
