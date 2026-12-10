@@ -21,7 +21,8 @@ impl ProcessSource for PsSource {
     }
 }
 
-fn parse_line(line: &str) -> Option<Proc> {
+/// Parses one row of `ps -Ao pid=,ppid=,rss=,etime=,args=` output.
+pub fn parse_line(line: &str) -> Option<Proc> {
     let mut rest = line;
     let pid = take(&mut rest).parse::<u32>().ok()?;
     let ppid = take(&mut rest).parse::<u32>().ok()?;
@@ -57,18 +58,41 @@ fn take<'a>(rest: &mut &'a str) -> &'a str {
 }
 
 /// Parses ps etime: [[dd-]hh:]mm:ss.
-fn parse_etime(s: &str) -> Option<u64> {
+pub fn parse_etime(s: &str) -> Option<u64> {
     let (days, hms) = match s.split_once('-') {
         Some((d, r)) => (d.parse::<u64>().ok()?, r),
         None => (0, s),
     };
+    let parts: Vec<u64> = hms
+        .split(':')
+        .map(|p| p.parse::<u64>().ok())
+        .collect::<Option<_>>()?;
+    etime_secs(days, &parts)
+}
+
+/// [[dd-]hh:]mm:ss folded into seconds with checked arithmetic.
+fn etime_secs(days: u64, parts: &[u64]) -> Option<u64> {
     let mut secs = 0u64;
-    for part in hms.split(':') {
-        secs = secs
-            .checked_mul(60)?
-            .checked_add(part.parse::<u64>().ok()?)?;
+    for &part in parts {
+        secs = secs.checked_mul(60)?.checked_add(part)?;
     }
     days.checked_mul(86_400)?.checked_add(secs)
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn etime_fold_never_wraps() {
+        let p0: u64 = kani::any();
+        let p1: u64 = kani::any();
+        if let Some(secs) = etime_secs(0, &[p0, p1]) {
+            // Any Some result is the exact mathematical value: no overflow
+            // was silently wrapped by the checked fold.
+            assert_eq!(u128::from(secs), u128::from(p0) * 60 + u128::from(p1));
+        }
+    }
 }
 
 #[cfg(test)]

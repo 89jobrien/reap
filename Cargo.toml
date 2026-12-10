@@ -7,3 +7,6 @@ description = "List and close memory-hungry dev processes (Claude sessions, rust
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

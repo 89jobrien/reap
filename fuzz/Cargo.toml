@@ -1,0 +1,37 @@
+[package]
+name = "reap-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.reap]
+path = ".."
+
+[[bin]]
+name = "fuzz_ps_line"
+path = "fuzz_targets/fuzz_ps_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ps_etime"
+path = "fuzz_targets/fuzz_ps_etime.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_duration"
+path = "fuzz_targets/fuzz_duration.rs"
+test = false
+doc = false
+bench = false
