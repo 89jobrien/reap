@@ -1,17 +1,14 @@
 //! Presentation and composition root: parses arguments, wires the infra
 //! adapters into the domain, and prints results.
 
-mod domain;
-mod infra;
-
 use clap::{Parser, Subcommand, ValueEnum};
-use domain::{
+use reap::domain::{
     Filter, Kind, Lineage, Proc, ProcessSource, Signaller, parse_duration, plan_close, select,
     select_tree,
 };
-use infra::kill::KillSignaller;
-use infra::ps::PsSource;
-use infra::render;
+use reap::infra::kill::KillSignaller;
+use reap::infra::ps::PsSource;
+use reap::infra::render;
 use std::collections::HashSet;
 
 /// List and close memory-hungry dev processes.
@@ -220,7 +217,7 @@ mod tests {
     struct FakeSource(Vec<Proc>);
 
     impl ProcessSource for FakeSource {
-        fn snapshot(&self) -> Result<Vec<Proc>, domain::Error> {
+        fn snapshot(&self) -> Result<Vec<Proc>, reap::domain::Error> {
             Ok(self.0.clone())
         }
     }
@@ -242,10 +239,10 @@ mod tests {
     }
 
     impl Signaller for FakeSignaller {
-        fn terminate_all(&self, pids: &[u32]) -> Vec<domain::SignalOutcome> {
+        fn terminate_all(&self, pids: &[u32]) -> Vec<reap::domain::SignalOutcome> {
             self.signalled.borrow_mut().extend_from_slice(pids);
             pids.iter()
-                .map(|&pid| domain::SignalOutcome {
+                .map(|&pid| reap::domain::SignalOutcome {
                     pid,
                     result: Ok(()),
                 })
