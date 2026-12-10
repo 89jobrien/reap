@@ -103,4 +103,22 @@ mod tests {
     fn invalid_etime_skips_row() {
         assert!(parse_line("  123     1  2048 not-a-time claude").is_none());
     }
+
+    #[test]
+    fn etime_roundtrips_generated_values() {
+        let cases = [
+            (0u64, 0u64, 0u64, 0u64),
+            (0, 1, 2, 3),
+            (1, 0, 0, 0),
+            (7, 23, 59, 58),
+        ];
+        for (d, h, m, s) in cases {
+            let expected = d * 86_400 + h * 3_600 + m * 60 + s;
+            let hms = format!("{h}:{m:02}:{s:02}");
+            if d == 0 {
+                assert_eq!(parse_etime(&hms), Some(expected));
+            }
+            assert_eq!(parse_etime(&format!("{d}-{hms}")), Some(expected));
+        }
+    }
 }

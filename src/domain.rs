@@ -547,4 +547,43 @@ mod tests {
         // Roots by RSS: 20, then 10; 10's descendants are signalled in reverse.
         assert_eq!(plan.signal_order(), vec![20, 12, 11, 10]);
     }
+
+    #[test]
+    fn forest_partition_is_exclusive_on_generated_tables() {
+        // Deterministic LCG instead of proptest: the dependency lockfile is
+        // frozen here, so generated cases must not need a new dev-dependency.
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        for _ in 0..200 {
+            let n = 2 + next() % 30;
+            let mut procs = Vec::new();
+            for pid in 1..=n {
+                let ppid = if pid == 1 { 0 } else { 1 + next() % (pid - 1) };
+                let kind = if next() % 3 == 0 { "claude" } else { "cargo" };
+                let rss = u64::from(next() % 500);
+                procs.push(proc_(pid, ppid, kind, rss, 0));
+            }
+            let lineage = Lineage::new(&procs);
+            let matched: Vec<&Proc> = procs.iter().filter(|p| p.pid % 3 != 0).collect();
+            let subtrees = forest(&lineage, &matched);
+            let mut seen = HashSet::new();
+            for subtree in &subtrees {
+                assert!(seen.insert(subtree.root.pid), "root repeated");
+                for d in &subtree.descendants {
+                    assert!(seen.insert(d.pid), "pid {} assigned twice", d.pid);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duration_roundtrips_generated_values() {
+        for n in (0..=1_000u64).chain([u64::MAX / 2, u64::MAX]) {
+            assert_eq!(parse_duration(&n.to_string()), Ok(n));
+            assert_eq!(parse_duration(&format!("{n}s")), Ok(n));
+        }
+    }
 }
