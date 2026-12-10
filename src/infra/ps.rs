@@ -64,9 +64,11 @@ fn parse_etime(s: &str) -> Option<u64> {
     };
     let mut secs = 0u64;
     for part in hms.split(':') {
-        secs = secs * 60 + part.parse::<u64>().ok()?;
+        secs = secs
+            .checked_mul(60)?
+            .checked_add(part.parse::<u64>().ok()?)?;
     }
-    Some(days * 86_400 + secs)
+    days.checked_mul(86_400)?.checked_add(secs)
 }
 
 #[cfg(test)]
@@ -102,6 +104,14 @@ mod tests {
     #[test]
     fn invalid_etime_skips_row() {
         assert!(parse_line("  123     1  2048 not-a-time claude").is_none());
+    }
+
+    #[test]
+    fn etime_overflow_is_rejected_not_wrapped() {
+        // 1844674407370955161 * 60 exceeds u64::MAX in the mm:ss fold.
+        assert_eq!(parse_etime("1844674407370955161:5"), None);
+        // 213503982334602 * 86_400 exceeds u64::MAX in the days scale.
+        assert_eq!(parse_etime("213503982334602-0:00:00"), None);
     }
 
     #[test]
