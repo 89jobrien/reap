@@ -12,6 +12,7 @@ use domain::{
 use infra::kill::KillSignaller;
 use infra::ps::PsSource;
 use infra::render;
+use std::collections::HashSet;
 
 /// List and close memory-hungry dev processes.
 #[derive(Parser)]
@@ -34,6 +35,9 @@ enum Cmd {
         /// Show matches as trees with their descendants.
         #[arg(long)]
         tree: bool,
+        /// Only processes whose parent is init or missing (detached leftovers).
+        #[arg(long, conflicts_with = "tree")]
+        orphans: bool,
     },
     /// Close matching processes (SIGTERM, then SIGKILL after 3s).
     /// Dry run unless --yes is passed.
@@ -87,7 +91,8 @@ fn main() {
             kind,
             older_than,
             tree,
-        } => filter_from(kind, older_than.as_deref()).and_then(|f| list(&source, f, tree)),
+            orphans,
+        } => filter_from(kind, older_than.as_deref()).and_then(|f| list(&source, f, tree, orphans)),
         Cmd::Close {
             kind,
             older_than,
@@ -117,7 +122,12 @@ fn filter_from(kind: Option<KindArg>, older_than: Option<&str>) -> Result<Filter
     })
 }
 
-fn list(source: &dyn ProcessSource, filter: Filter, tree: bool) -> Result<(), String> {
+fn list(
+    source: &dyn ProcessSource,
+    filter: Filter,
+    tree: bool,
+    orphans: bool,
+) -> Result<(), String> {
     let procs = source.snapshot().map_err(|e| e.to_string())?;
     let lineage = Lineage::new(&procs);
     if tree {
@@ -130,7 +140,10 @@ fn list(source: &dyn ProcessSource, filter: Filter, tree: bool) -> Result<(), St
         println!("\n{}", render::total(&render::flatten(&forest), "total"));
         return Ok(());
     }
-    let selected = select(&lineage, &filter);
+    let mut selected = select(&lineage, &filter);
+    if orphans {
+        retain_orphans(&mut selected, &lineage);
+    }
     if selected.is_empty() {
         println!("no matching processes");
         return Ok(());
@@ -138,6 +151,12 @@ fn list(source: &dyn ProcessSource, filter: Filter, tree: bool) -> Result<(), St
     print!("{}", render::processes(&selected));
     println!("\n{}", render::total(&selected, "total"));
     Ok(())
+}
+
+/// Keeps only processes whose parent is init or missing from the snapshot.
+fn retain_orphans<'a>(selected: &mut Vec<&'a Proc>, lineage: &Lineage<'a>) {
+    let detached: HashSet<u32> = lineage.orphans().iter().map(|p| p.pid).collect();
+    selected.retain(|p| detached.contains(&p.pid));
 }
 
 fn close(
@@ -307,5 +326,23 @@ mod tests {
         close(&src, &sig, claude_filter(), &[], true, true, 100).unwrap();
         // Roots by RSS: 60 then 62. Child 61 goes before its root 60.
         assert_eq!(sig.signalled(), vec![61, 60, 62]);
+    }
+
+    #[test]
+    fn retain_orphans_keeps_only_detached_processes() {
+        let procs = vec![
+            proc_(10, 1, "claude", 1, 0),
+            proc_(11, 10, "cargo", 1, 0),
+            proc_(12, 999, "claude", 1, 0),
+        ];
+        let lineage = Lineage::new(&procs);
+        let filter = Filter {
+            kind: Some(Kind::Claude),
+            min_age_secs: 0,
+        };
+        let mut selected = select(&lineage, &filter);
+        retain_orphans(&mut selected, &lineage);
+        let ids: Vec<u32> = selected.iter().map(|p| p.pid).collect();
+        assert_eq!(ids, vec![10, 12]);
     }
 }

@@ -179,8 +179,6 @@ impl<'a> Lineage<'a> {
     }
 
     /// Processes whose parent is init or missing from the snapshot.
-    /// Kept as the hook for a future `--orphans` flag; no CLI consumer yet.
-    #[allow(dead_code)]
     pub fn orphans(&self) -> Vec<&'a Proc> {
         self.procs
             .iter()
