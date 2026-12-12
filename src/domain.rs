@@ -194,6 +194,15 @@ pub fn select<'a>(lineage: &Lineage<'a>, filter: &Filter) -> Vec<&'a Proc> {
     out
 }
 
+/// Orphaned processes matching `filter`, largest resident memory first.
+pub fn select_orphans<'a>(lineage: &Lineage<'a>, filter: &Filter) -> Vec<&'a Proc> {
+    let detached: HashSet<u32> = lineage.orphans().iter().map(|p| p.pid).collect();
+    select(lineage, filter)
+        .into_iter()
+        .filter(|p| detached.contains(&p.pid))
+        .collect()
+}
+
 /// One matched process and the processes assigned to it.
 #[derive(Debug)]
 pub struct Subtree<'a> {
@@ -653,5 +662,21 @@ mod tests {
             .map(|p| p.pid)
             .collect();
         assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn select_orphans_keeps_only_detached_processes() {
+        let procs = vec![
+            proc_(10, 1, "claude", 1, 0),
+            proc_(11, 10, "cargo", 1, 0),
+            proc_(12, 999, "claude", 1, 0),
+        ];
+        let lineage = Lineage::new(&procs);
+        let f = Filter {
+            kind: Some(Kind::Claude),
+            min_age_secs: 0,
+        };
+        let ids: Vec<u32> = select_orphans(&lineage, &f).iter().map(|p| p.pid).collect();
+        assert_eq!(ids, vec![10, 12]);
     }
 }
