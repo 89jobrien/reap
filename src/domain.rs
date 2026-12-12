@@ -272,6 +272,16 @@ impl Guard {
             Self::CriticalService => "critical service",
         }
     }
+
+    /// Stable machine-readable name for JSON output.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::SelfOrAncestor => "self-or-ancestor",
+            Self::SystemUser => "system-user",
+            Self::SystemPath => "system-path",
+            Self::CriticalService => "critical-service",
+        }
+    }
 }
 
 /// One process refused by a close, with the reason.
@@ -801,6 +811,7 @@ mod tests {
             guard(&proc_(4, 1, "postgres", 1, 0)),
             Some(Guard::CriticalService)
         );
+        assert_eq!(Guard::CriticalService.slug(), "critical-service");
     }
 
     #[test]

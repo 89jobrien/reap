@@ -34,6 +34,9 @@ enum Cmd {
         /// Only processes whose parent is init or missing (detached leftovers).
         #[arg(long, conflicts_with = "tree")]
         orphans: bool,
+        /// Print machine-readable JSON instead of a table.
+        #[arg(long, conflicts_with = "tree")]
+        json: bool,
     },
     /// Close matching processes (SIGTERM, then SIGKILL after 3s).
     /// Dry run unless --yes is passed.
@@ -53,6 +56,9 @@ enum Cmd {
         /// Actually send signals. Without this, only prints the plan.
         #[arg(long)]
         yes: bool,
+        /// Print the plan as JSON instead of signalling.
+        #[arg(long, conflicts_with = "yes")]
+        json: bool,
     },
 }
 
@@ -88,20 +94,36 @@ fn main() {
             older_than,
             tree,
             orphans,
-        } => filter_from(kind, older_than.as_deref()).and_then(|f| list(&source, f, tree, orphans)),
+            json,
+        } => filter_from(kind, older_than.as_deref())
+            .and_then(|f| list(&source, f, tree, orphans, json)),
         Cmd::Close {
             kind,
             older_than,
             pid,
             tree,
             yes,
+            json,
         } => {
             let filter = if kind.is_some() || older_than.is_some() {
                 filter_from(kind, older_than.as_deref()).map(Some)
             } else {
                 Ok(None)
             };
-            filter.and_then(|f| close(&source, &signaller, f, &pid, tree, yes, std::process::id()))
+            filter.and_then(|filter| {
+                close(
+                    &source,
+                    &signaller,
+                    &CloseOptions {
+                        filter,
+                        pids: pid,
+                        tree,
+                        yes,
+                        json,
+                        self_pid: std::process::id(),
+                    },
+                )
+            })
         }
     };
 
@@ -123,6 +145,7 @@ fn list(
     filter: Filter,
     tree: bool,
     orphans: bool,
+    json: bool,
 ) -> Result<(), String> {
     let procs = source.snapshot().map_err(|e| e.to_string())?;
     let lineage = Lineage::new(&procs);
@@ -141,6 +164,10 @@ fn list(
     } else {
         select(&lineage, &filter)
     };
+    if json {
+        println!("{}", render::processes_json(&selected));
+        return Ok(());
+    }
     if selected.is_empty() {
         println!("no matching processes");
         return Ok(());
@@ -150,22 +177,39 @@ fn list(
     Ok(())
 }
 
+/// Everything a close invocation needs beyond its adapters.
+struct CloseOptions {
+    filter: Option<Filter>,
+    pids: Vec<u32>,
+    tree: bool,
+    yes: bool,
+    json: bool,
+    self_pid: u32,
+}
+
 fn close(
     source: &dyn ProcessSource,
     signaller: &dyn Signaller,
-    filter: Option<Filter>,
-    pids: &[u32],
-    tree: bool,
-    yes: bool,
-    self_pid: u32,
+    opts: &CloseOptions,
 ) -> Result<(), String> {
-    if filter.is_none() && pids.is_empty() {
+    if opts.filter.is_none() && opts.pids.is_empty() {
         return Err("refusing to close everything: pass --kind, --older-than, or --pid".into());
     }
 
     let procs = source.snapshot().map_err(|e| e.to_string())?;
     let lineage = Lineage::new(&procs);
-    let plan = plan_close(&lineage, filter.as_ref(), pids, self_pid, tree);
+    let plan = plan_close(
+        &lineage,
+        opts.filter.as_ref(),
+        &opts.pids,
+        opts.self_pid,
+        opts.tree,
+    );
+
+    if opts.json {
+        println!("{}", render::plan_json(&plan));
+        return Ok(());
+    }
 
     for pid in &plan.missing {
         eprintln!("pid {pid} not found, skipping");
@@ -178,7 +222,7 @@ fn close(
         return Ok(());
     }
 
-    if tree {
+    if opts.tree {
         print!("{}", render::tree(&lineage, &plan.roots));
     } else {
         let rows: Vec<&Proc> = plan.roots.iter().map(|s| s.root).collect();
@@ -189,7 +233,7 @@ fn close(
         render::total(&render::flatten(&plan.roots), "to free")
     );
 
-    if !yes {
+    if !opts.yes {
         println!("dry run; re-run with --yes to send signals");
         return Ok(());
     }
@@ -272,11 +316,22 @@ mod tests {
         })
     }
 
+    fn close_opts(filter: Option<Filter>, pids: &[u32], tree: bool, yes: bool) -> CloseOptions {
+        CloseOptions {
+            filter,
+            pids: pids.to_vec(),
+            tree,
+            yes,
+            json: false,
+            self_pid: 100,
+        }
+    }
+
     #[test]
     fn close_refuses_without_filter_or_pid() {
         let src = FakeSource(procs());
         let sig = FakeSignaller::new();
-        let err = close(&src, &sig, None, &[], false, true, 100).unwrap_err();
+        let err = close(&src, &sig, &close_opts(None, &[], false, true)).unwrap_err();
         assert!(err.contains("refusing"));
         assert!(sig.signalled().is_empty());
     }
@@ -285,7 +340,12 @@ mod tests {
     fn close_dry_run_sends_nothing() {
         let src = FakeSource(procs());
         let sig = FakeSignaller::new();
-        close(&src, &sig, claude_filter(), &[70, 999], false, false, 100).unwrap();
+        close(
+            &src,
+            &sig,
+            &close_opts(claude_filter(), &[70, 999], false, false),
+        )
+        .unwrap();
         assert!(sig.signalled().is_empty());
     }
 
@@ -293,7 +353,12 @@ mod tests {
     fn close_yes_signals_targets_in_order_and_skips_protected_missing() {
         let src = FakeSource(procs());
         let sig = FakeSignaller::new();
-        close(&src, &sig, claude_filter(), &[70, 999], false, true, 100).unwrap();
+        close(
+            &src,
+            &sig,
+            &close_opts(claude_filter(), &[70, 999], false, true),
+        )
+        .unwrap();
         // largest first; pid 70 via filter+pid deduped; protected 50 + missing 999 skipped
         assert_eq!(sig.signalled(), vec![60, 70]);
     }
@@ -302,7 +367,12 @@ mod tests {
     fn close_nothing_to_close_sends_nothing() {
         let src = FakeSource(vec![proc_(100, 1, "reap", 1, 0)]);
         let sig = FakeSignaller::new();
-        close(&src, &sig, claude_filter(), &[999], false, true, 100).unwrap();
+        close(
+            &src,
+            &sig,
+            &close_opts(claude_filter(), &[999], false, true),
+        )
+        .unwrap();
         assert!(sig.signalled().is_empty());
     }
 
@@ -315,7 +385,7 @@ mod tests {
             proc_(62, 1, "claude", 100, 9_000),
         ]);
         let sig = FakeSignaller::new();
-        close(&src, &sig, claude_filter(), &[], true, true, 100).unwrap();
+        close(&src, &sig, &close_opts(claude_filter(), &[], true, true)).unwrap();
         // Roots by RSS: 60 then 62. Child 61 goes before its root 60.
         assert_eq!(sig.signalled(), vec![61, 60, 62]);
     }

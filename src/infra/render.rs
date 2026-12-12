@@ -1,6 +1,6 @@
 //! Terminal rendering: process tables and trees as plain text.
 
-use crate::domain::{Kind, Lineage, Proc, Subtree};
+use crate::domain::{ClosePlan, Kind, Lineage, Proc, Subtree};
 use std::collections::HashSet;
 
 /// Header plus one row per process.
@@ -42,6 +42,84 @@ pub fn flatten<'a>(forest: &[Subtree<'a>]) -> Vec<&'a Proc> {
         out.push(subtree.root);
         out.extend_from_slice(&subtree.descendants);
     }
+    out
+}
+
+/// JSON array of process rows.
+pub fn processes_json(procs: &[&Proc]) -> String {
+    let rows: Vec<String> = procs.iter().map(|p| process_json(p)).collect();
+    format!("[{}]", rows.join(","))
+}
+
+/// JSON object describing a close plan.
+pub fn plan_json(plan: &ClosePlan) -> String {
+    let roots: Vec<String> = plan
+        .roots
+        .iter()
+        .map(|s| {
+            let descendants: Vec<String> =
+                s.descendants.iter().map(|p| p.pid.to_string()).collect();
+            format!(
+                "{{\"pid\":{},\"descendants\":[{}]}}",
+                s.root.pid,
+                descendants.join(",")
+            )
+        })
+        .collect();
+    let protected: Vec<String> = plan
+        .protected
+        .iter()
+        .map(|r| {
+            format!(
+                "{{\"pid\":{},\"guard\":{}}}",
+                r.proc.pid,
+                json_string(r.guard.slug())
+            )
+        })
+        .collect();
+    let missing: Vec<String> = plan.missing.iter().map(|pid| pid.to_string()).collect();
+    format!(
+        "{{\"roots\":[{}],\"protected\":[{}],\"missing\":[{}]}}",
+        roots.join(","),
+        protected.join(","),
+        missing.join(",")
+    )
+}
+
+fn process_json(p: &Proc) -> String {
+    let kind = match p.category() {
+        Some(Kind::Claude) => "\"claude\"",
+        Some(Kind::RustAnalyzer) => "\"rust-analyzer\"",
+        Some(Kind::Cargo) => "\"cargo\"",
+        None => "null",
+    };
+    format!(
+        "{{\"pid\":{},\"ppid\":{},\"uid\":{},\"kind\":{},\"rss_kb\":{},\"age_secs\":{},\"args\":{}}}",
+        p.pid,
+        p.ppid,
+        p.uid,
+        kind,
+        p.rss_kb,
+        p.age_secs,
+        json_string(&p.args)
+    )
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
     out
 }
 
@@ -102,7 +180,7 @@ fn humanize(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{Filter, select_tree};
+    use crate::domain::{ClosePlan, Filter, Guard, Refusal, select_tree};
 
     fn proc_(pid: u32, ppid: u32, argv0: &str, rss_kb: u64, age_secs: u64) -> Proc {
         Proc {
@@ -198,5 +276,43 @@ mod tests {
         assert!(lines[0].contains("PID"));
         assert!(lines[1].starts_with("    123"), "{:?}", lines[1]);
         assert_eq!(processes(&[]).lines().count(), 1);
+    }
+
+    #[test]
+    fn json_string_escapes_specials() {
+        assert_eq!(json_string("a\"b\\c\nd\te"), "\"a\\\"b\\\\c\\nd\\te\"");
+        assert_eq!(json_string("\u{0001}"), "\"\\u0001\"");
+    }
+
+    #[test]
+    fn processes_json_emits_one_object_per_process() {
+        let p = proc_(10, 1, "claude", 2_048, 90);
+        assert_eq!(
+            processes_json(&[&p]),
+            "[{\"pid\":10,\"ppid\":1,\"uid\":501,\"kind\":\"claude\",\"rss_kb\":2048,\"age_secs\":90,\"args\":\"claude\"}]"
+        );
+        assert_eq!(processes_json(&[]), "[]");
+    }
+
+    #[test]
+    fn plan_json_describes_roots_protected_and_missing() {
+        let p = proc_(10, 1, "claude", 2_000, 0);
+        let child = proc_(11, 10, "cargo", 1, 0);
+        let refused = proc_(50, 1, "postgres", 1, 0);
+        let plan = ClosePlan {
+            roots: vec![Subtree {
+                root: &p,
+                descendants: vec![&child],
+            }],
+            protected: vec![Refusal {
+                proc: &refused,
+                guard: Guard::CriticalService,
+            }],
+            missing: vec![999],
+        };
+        assert_eq!(
+            plan_json(&plan),
+            "{\"roots\":[{\"pid\":10,\"descendants\":[11]}],\"protected\":[{\"pid\":50,\"guard\":\"critical-service\"}],\"missing\":[999]}"
+        );
     }
 }
