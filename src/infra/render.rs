@@ -1,6 +1,6 @@
 //! Terminal rendering: process tables and trees as plain text.
 
-use crate::domain::{ClosePlan, Kind, Lineage, Proc, Subtree};
+use crate::domain::{Candidate, ClosePlan, Kind, Lineage, Proc, Subtree};
 use std::collections::HashSet;
 
 /// Header plus one row per process.
@@ -84,6 +84,56 @@ pub fn plan_json(plan: &ClosePlan) -> String {
         protected.join(","),
         missing.join(",")
     )
+}
+
+/// JSON array of scored candidates.
+pub fn candidates_json(cands: &[Candidate]) -> String {
+    let rows: Vec<String> = cands
+        .iter()
+        .map(|c| {
+            let signals: Vec<String> = c
+                .signals
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{{\"name\":{},\"weight\":{}}}",
+                        json_string(s.name),
+                        s.weight
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"pid\":{},\"score\":{},\"signals\":[{}],\"args\":{}}}",
+                c.proc.pid,
+                c.score,
+                signals.join(","),
+                json_string(&c.proc.args)
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(","))
+}
+
+/// Table of scored candidates with their reasons.
+pub fn candidates(cands: &[Candidate]) -> String {
+    let mut out = format!(
+        "{:>7}  {:>6}  {:>6}  {:>5}  {:<44}  {}\n",
+        "PID", "AGE", "RSS_MB", "SCORE", "SIGNALS", "COMMAND"
+    );
+    for c in cands {
+        let signals: Vec<&str> = c.signals.iter().map(|s| s.name).collect();
+        let args: String = c.proc.args.chars().take(70).collect();
+        out.push_str(&format!(
+            "{:>7}  {:>6}  {:>6}  {:>5.1}  {:<44}  {}\n",
+            c.proc.pid,
+            humanize(c.proc.age_secs),
+            c.proc.rss_kb / 1024,
+            c.score,
+            signals.join(","),
+            args
+        ));
+    }
+    out
 }
 
 fn process_json(p: &Proc) -> String {
@@ -180,13 +230,14 @@ fn humanize(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{ClosePlan, Filter, Guard, Refusal, select_tree};
+    use crate::domain::{Candidate, ClosePlan, Filter, Guard, Refusal, Signal, select_tree};
 
     fn proc_(pid: u32, ppid: u32, argv0: &str, rss_kb: u64, age_secs: u64) -> Proc {
         Proc {
             pid,
             ppid,
             uid: 501,
+            tty: "ttys000".into(),
             rss_kb,
             age_secs,
             argv0: argv0.into(),
@@ -313,6 +364,37 @@ mod tests {
         assert_eq!(
             plan_json(&plan),
             "{\"roots\":[{\"pid\":10,\"descendants\":[11]}],\"protected\":[{\"pid\":50,\"guard\":\"critical-service\"}],\"missing\":[999]}"
+        );
+    }
+
+    #[test]
+    fn candidates_render_signals_and_json() {
+        let p = proc_(10, 1, "vite", 2_048, 90_000);
+        let cands = vec![Candidate {
+            proc: &p,
+            score: 9.5,
+            signals: vec![
+                Signal {
+                    name: "vite",
+                    weight: 5.0,
+                },
+                Signal {
+                    name: "orphaned",
+                    weight: 3.0,
+                },
+                Signal {
+                    name: "no-tty",
+                    weight: 1.5,
+                },
+            ],
+        }];
+        let table = candidates(&cands);
+        assert!(table.contains("SCORE"));
+        let row = table.lines().nth(1).unwrap();
+        assert!(row.contains("vite,orphaned,no-tty"), "{row}");
+        assert_eq!(
+            candidates_json(&cands),
+            "[{\"pid\":10,\"score\":9.5,\"signals\":[{\"name\":\"vite\",\"weight\":5},{\"name\":\"orphaned\",\"weight\":3},{\"name\":\"no-tty\",\"weight\":1.5}],\"args\":\"vite\"}]"
         );
     }
 }

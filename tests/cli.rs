@@ -42,3 +42,12 @@ fn close_unknown_pid_is_a_safe_no_op() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("nothing to close"), "{stdout}");
 }
+
+#[test]
+fn scan_and_json_outputs_succeed() {
+    assert!(reap(&["scan"]).status.success());
+    assert!(reap(&["scan", "--all", "--json"]).status.success());
+    assert!(reap(&["list", "--json"]).status.success());
+    // Dry run by default: safe even when stale processes exist.
+    assert!(reap(&["close", "--stale"]).status.success());
+}

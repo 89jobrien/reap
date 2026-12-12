@@ -3,8 +3,8 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use reap::domain::{
-    Filter, Kind, Lineage, Proc, ProcessSource, Signaller, parse_duration, plan_close, select,
-    select_orphans, select_tree,
+    Candidate, Filter, Kind, Lineage, Policy, Proc, ProcessSource, Signaller, parse_duration,
+    plan_close, scan, select, select_orphans, select_tree,
 };
 use reap::infra::kill::KillSignaller;
 use reap::infra::ps::PsSource;
@@ -38,6 +38,15 @@ enum Cmd {
         #[arg(long, conflicts_with = "tree")]
         json: bool,
     },
+    /// Score dev processes that look stale, best first.
+    Scan {
+        /// Include candidates below the staleness threshold.
+        #[arg(long)]
+        all: bool,
+        /// Print machine-readable JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
     /// Close matching processes (SIGTERM, then SIGKILL after 3s).
     /// Dry run unless --yes is passed.
     Close {
@@ -62,6 +71,9 @@ enum Cmd {
         /// Print the plan as JSON instead of signalling.
         #[arg(long, conflicts_with = "yes")]
         json: bool,
+        /// Select stale dev processes by score (see `reap scan`).
+        #[arg(long)]
+        stale: bool,
     },
 }
 
@@ -100,6 +112,7 @@ fn main() {
             json,
         } => filter_from(kind, older_than.as_deref())
             .and_then(|f| list(&source, f, tree, orphans, json)),
+        Cmd::Scan { all, json } => scan_cmd(&source, all, json),
         Cmd::Close {
             kind,
             older_than,
@@ -108,6 +121,7 @@ fn main() {
             yes,
             pick,
             json,
+            stale,
         } => {
             let filter = if kind.is_some() || older_than.is_some() {
                 filter_from(kind, older_than.as_deref()).map(Some)
@@ -130,6 +144,7 @@ fn main() {
                         tree,
                         yes,
                         json,
+                        stale,
                         self_pid: std::process::id(),
                     },
                     confirmer,
@@ -188,6 +203,32 @@ fn list(
     Ok(())
 }
 
+fn scan_cmd(source: &dyn ProcessSource, all: bool, json: bool) -> Result<(), String> {
+    let procs = source.snapshot().map_err(|e| e.to_string())?;
+    let lineage = Lineage::new(&procs);
+    let policy = Policy::default();
+    let candidates: Vec<Candidate> = scan(&lineage, &policy)
+        .into_iter()
+        .filter(|c| all || policy.is_stale(c))
+        .collect();
+    if json {
+        println!("{}", render::candidates_json(&candidates));
+        return Ok(());
+    }
+    if candidates.is_empty() {
+        println!("no stale dev processes");
+        return Ok(());
+    }
+    print!("{}", render::candidates(&candidates));
+    let total: u64 = candidates.iter().map(|c| c.proc.rss_kb).sum();
+    println!(
+        "\n{} candidates, {} MB recoverable",
+        candidates.len(),
+        total / 1024
+    );
+    Ok(())
+}
+
 /// Everything a close invocation needs beyond its adapters.
 struct CloseOptions {
     filter: Option<Filter>,
@@ -195,6 +236,7 @@ struct CloseOptions {
     tree: bool,
     yes: bool,
     json: bool,
+    stale: bool,
     self_pid: u32,
 }
 
@@ -224,16 +266,28 @@ fn close(
     opts: &CloseOptions,
     confirmer: Option<&mut dyn Confirmer>,
 ) -> Result<(), String> {
-    if opts.filter.is_none() && opts.pids.is_empty() {
-        return Err("refusing to close everything: pass --kind, --older-than, or --pid".into());
+    if opts.filter.is_none() && opts.pids.is_empty() && !opts.stale {
+        return Err(
+            "refusing to close everything: pass --kind, --older-than, --pid, or --stale".into(),
+        );
     }
 
     let procs = source.snapshot().map_err(|e| e.to_string())?;
     let lineage = Lineage::new(&procs);
+    let mut pids = opts.pids.clone();
+    if opts.stale {
+        let policy = Policy::default();
+        pids.extend(
+            scan(&lineage, &policy)
+                .into_iter()
+                .filter(|c| policy.is_stale(c))
+                .map(|c| c.proc.pid),
+        );
+    }
     let mut plan = plan_close(
         &lineage,
         opts.filter.as_ref(),
-        &opts.pids,
+        &pids,
         opts.self_pid,
         opts.tree,
     );
@@ -351,6 +405,7 @@ mod tests {
             pid,
             ppid,
             uid: 501,
+            tty: "ttys000".into(),
             rss_kb,
             age_secs,
             argv0: argv0.into(),
@@ -381,6 +436,7 @@ mod tests {
             tree,
             yes,
             json: false,
+            stale: false,
             self_pid: 100,
         }
     }
@@ -476,6 +532,26 @@ mod tests {
         // signalled even though --yes was not passed.
         assert_eq!(*confirmer.asked.borrow(), vec![60, 70]);
         assert_eq!(sig.signalled(), vec![70]);
+    }
+
+    #[test]
+    fn close_stale_targets_scored_candidates_only() {
+        let src = FakeSource(vec![
+            proc_(100, 1, "reap", 1, 0),
+            Proc {
+                tty: "??".into(),
+                ..proc_(60, 1, "vite", 200, 172_800)
+            },
+            proc_(70, 1, "claude", 100, 9_000),
+        ]);
+        let sig = FakeSignaller::new();
+        let opts = CloseOptions {
+            stale: true,
+            ..close_opts(None, &[], false, true)
+        };
+        close(&src, &sig, &opts, None).unwrap();
+        // Only the scored stale vite process; claude has no dev-context signals.
+        assert_eq!(sig.signalled(), vec![60]);
     }
 
     #[test]

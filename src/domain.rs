@@ -17,6 +17,7 @@ pub struct Proc {
     pub pid: u32,
     pub ppid: u32,
     pub uid: u32,
+    pub tty: String,
     pub rss_kb: u64,
     pub age_secs: u64,
     pub argv0: String,
@@ -179,11 +180,19 @@ impl<'a> Lineage<'a> {
         out
     }
 
+    /// True when the parent is init or absent from the snapshot.
+    pub fn is_orphan(&self, pid: u32) -> bool {
+        match self.get(pid) {
+            Some(p) => p.pid != 1 && (p.ppid <= 1 || !self.by_pid.contains_key(&p.ppid)),
+            None => false,
+        }
+    }
+
     /// Processes whose parent is init or missing from the snapshot.
     pub fn orphans(&self) -> Vec<&'a Proc> {
         self.procs
             .iter()
-            .filter(|p| p.pid != 1 && (p.ppid <= 1 || !self.by_pid.contains_key(&p.ppid)))
+            .filter(|p| self.is_orphan(p.pid))
             .collect()
     }
 }
@@ -202,6 +211,171 @@ pub fn select_orphans<'a>(lineage: &Lineage<'a>, filter: &Filter) -> Vec<&'a Pro
         .into_iter()
         .filter(|p| detached.contains(&p.pid))
         .collect()
+}
+
+/// One heuristic that contributed to a candidate's score.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Signal {
+    pub name: &'static str,
+    pub weight: f64,
+}
+
+/// A process that looks like a stale dev process, with the reasons why.
+#[derive(Debug)]
+pub struct Candidate<'a> {
+    pub proc: &'a Proc,
+    pub score: f64,
+    pub signals: Vec<Signal>,
+}
+
+/// Thresholds for stale-process scoring.
+#[derive(Clone, Copy, Debug)]
+pub struct Policy {
+    pub threshold: f64,
+    pub min_age_secs: u64,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            threshold: 6.0,
+            min_age_secs: 300,
+        }
+    }
+}
+
+impl Policy {
+    pub fn is_stale(&self, c: &Candidate) -> bool {
+        c.score >= self.threshold
+    }
+}
+
+/// Scores one process. Empty when it has no dev context, so a random old
+/// daemon is never flagged.
+pub fn score(lineage: &Lineage, p: &Proc) -> Vec<Signal> {
+    let pattern = dev_pattern(&p.args);
+    let node_modules = p.args.contains("/node_modules/");
+    if pattern.is_none() && !node_modules {
+        return Vec::new();
+    }
+
+    let mut signals = Vec::new();
+    if let Some(name) = pattern {
+        signals.push(Signal { name, weight: 5.0 });
+    }
+    if node_modules {
+        signals.push(Signal {
+            name: "node-modules",
+            weight: 2.0,
+        });
+    }
+    let orphaned = lineage.is_orphan(p.pid);
+    if orphaned {
+        signals.push(Signal {
+            name: "orphaned",
+            weight: 3.0,
+        });
+    }
+    if no_tty(p) {
+        signals.push(Signal {
+            name: "no-tty",
+            weight: 1.5,
+        });
+    }
+    if orphaned && p.age_secs > 4 * 3_600 {
+        signals.push(Signal {
+            name: "age-4h-orphan",
+            weight: 2.0,
+        });
+    }
+    if orphaned && p.age_secs > 24 * 3_600 {
+        signals.push(Signal {
+            name: "age-24h-orphan",
+            weight: 3.0,
+        });
+    }
+    if p.age_secs > 7 * 86_400 {
+        signals.push(Signal {
+            name: "age-7d",
+            weight: 5.0,
+        });
+    }
+    signals
+}
+
+/// Scored dev processes at least `policy.min_age_secs` old, best first.
+/// Guarded infrastructure is never a candidate.
+pub fn scan<'a>(lineage: &Lineage<'a>, policy: &Policy) -> Vec<Candidate<'a>> {
+    let mut out: Vec<Candidate> = lineage
+        .procs
+        .iter()
+        .filter(|p| p.age_secs >= policy.min_age_secs && guard(p).is_none())
+        .filter_map(|p| {
+            let signals = score(lineage, p);
+            if signals.is_empty() {
+                None
+            } else {
+                let score = signals.iter().map(|s| s.weight).sum();
+                Some(Candidate {
+                    proc: p,
+                    score,
+                    signals,
+                })
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+fn no_tty(p: &Proc) -> bool {
+    matches!(p.tty.as_str(), "" | "-" | "?" | "??")
+}
+
+/// Recognized dev tool in a command line, most specific patterns first.
+fn dev_pattern(args: &str) -> Option<&'static str> {
+    const PATTERNS: &[(&str, &str)] = &[
+        ("next dev", "next-dev"),
+        ("vitest", "vitest"),
+        ("vite", "vite"),
+        ("jest", "jest"),
+        ("webpack serve", "webpack"),
+        ("nodemon", "nodemon"),
+        ("storybook", "storybook"),
+        ("expo start", "expo"),
+        ("remix dev", "remix"),
+        ("astro dev", "astro"),
+        ("nuxt dev", "nuxt"),
+        ("tsx watch", "tsx"),
+        ("concurrently", "concurrently"),
+        ("npm run dev", "npm-dev"),
+        ("pnpm run dev", "pnpm-dev"),
+        ("yarn dev", "yarn-dev"),
+        ("bun run dev", "bun-dev"),
+        ("npm test", "npm-test"),
+        ("pnpm test", "pnpm-test"),
+        ("yarn test", "yarn-test"),
+        ("cargo watch", "cargo-watch"),
+        ("cargo test", "cargo-test"),
+        ("pytest", "pytest"),
+        ("uvicorn", "uvicorn"),
+        ("flask run", "flask"),
+        ("runserver", "django"),
+        ("go test", "go-test"),
+        ("go run", "go-run"),
+        ("chrome-headless-shell", "chrome-headless"),
+        ("playwright", "playwright"),
+        ("puppeteer", "puppeteer"),
+    ];
+    let hay = args.to_ascii_lowercase();
+    PATTERNS
+        .iter()
+        .find(|(needle, _)| hay.contains(*needle))
+        .map(|&(_, name)| name)
 }
 
 /// One matched process and the processes assigned to it.
@@ -460,6 +634,7 @@ mod tests {
             pid,
             ppid,
             uid: 501,
+            tty: "ttys000".into(),
             rss_kb,
             age_secs,
             argv0: argv0.into(),
@@ -830,5 +1005,43 @@ mod tests {
         assert_eq!(plan.protected.len(), 1);
         assert_eq!(plan.protected[0].proc.pid, 11);
         assert_eq!(plan.protected[0].guard, Guard::SystemUser);
+    }
+
+    #[test]
+    fn score_needs_dev_context() {
+        let procs = vec![proc_(1, 0, "launchd", 1, 90_000)];
+        let lineage = Lineage::new(&procs);
+        assert!(score(&lineage, lineage.get(1).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn scan_scores_dev_processes_with_reasons() {
+        let procs = vec![
+            proc_(1, 0, "launchd", 1, 0),
+            Proc {
+                tty: "??".into(),
+                ..proc_(10, 1, "vite", 500, 90_000)
+            },
+            proc_(11, 1, "postgres", 100, 90_000),
+            proc_(12, 1, "vite", 100, 60),
+        ];
+        let lineage = Lineage::new(&procs);
+        let policy = Policy::default();
+        let cands = scan(&lineage, &policy);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].proc.pid, 10);
+        let names: Vec<&str> = cands[0].signals.iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "vite",
+                "orphaned",
+                "no-tty",
+                "age-4h-orphan",
+                "age-24h-orphan"
+            ]
+        );
+        assert!((cands[0].score - 14.5).abs() < f64::EPSILON);
+        assert!(policy.is_stale(&cands[0]));
     }
 }
