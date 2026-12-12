@@ -56,6 +56,9 @@ enum Cmd {
         /// Actually send signals. Without this, only prints the plan.
         #[arg(long)]
         yes: bool,
+        /// Confirm each process individually (implies asking before signalling).
+        #[arg(long, conflicts_with = "yes")]
+        pick: bool,
         /// Print the plan as JSON instead of signalling.
         #[arg(long, conflicts_with = "yes")]
         json: bool,
@@ -103,6 +106,7 @@ fn main() {
             pid,
             tree,
             yes,
+            pick,
             json,
         } => {
             let filter = if kind.is_some() || older_than.is_some() {
@@ -111,6 +115,12 @@ fn main() {
                 Ok(None)
             };
             filter.and_then(|filter| {
+                let mut stdin_confirmer = StdinConfirmer;
+                let confirmer: Option<&mut dyn Confirmer> = if pick {
+                    Some(&mut stdin_confirmer)
+                } else {
+                    None
+                };
                 close(
                     &source,
                     &signaller,
@@ -122,6 +132,7 @@ fn main() {
                         json,
                         self_pid: std::process::id(),
                     },
+                    confirmer,
                 )
             })
         }
@@ -187,10 +198,31 @@ struct CloseOptions {
     self_pid: u32,
 }
 
+/// Asks whether a planned process should be closed.
+trait Confirmer {
+    fn confirm(&mut self, p: &Proc) -> bool;
+}
+
+struct StdinConfirmer;
+
+impl Confirmer for StdinConfirmer {
+    fn confirm(&mut self, p: &Proc) -> bool {
+        use std::io::Write;
+        print!("close {}? [y/N] ", p.pid);
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            return false;
+        }
+        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    }
+}
+
 fn close(
     source: &dyn ProcessSource,
     signaller: &dyn Signaller,
     opts: &CloseOptions,
+    confirmer: Option<&mut dyn Confirmer>,
 ) -> Result<(), String> {
     if opts.filter.is_none() && opts.pids.is_empty() {
         return Err("refusing to close everything: pass --kind, --older-than, or --pid".into());
@@ -198,13 +230,23 @@ fn close(
 
     let procs = source.snapshot().map_err(|e| e.to_string())?;
     let lineage = Lineage::new(&procs);
-    let plan = plan_close(
+    let mut plan = plan_close(
         &lineage,
         opts.filter.as_ref(),
         &opts.pids,
         opts.self_pid,
         opts.tree,
     );
+
+    let picked = confirmer.is_some();
+    if let Some(confirmer) = confirmer {
+        plan.roots
+            .retain_mut(|subtree| confirmer.confirm(subtree.root));
+        if plan.roots.is_empty() {
+            println!("nothing selected");
+            return Ok(());
+        }
+    }
 
     if opts.json {
         println!("{}", render::plan_json(&plan));
@@ -233,7 +275,7 @@ fn close(
         render::total(&render::flatten(&plan.roots), "to free")
     );
 
-    if !opts.yes {
+    if !opts.yes && !picked {
         println!("dry run; re-run with --yes to send signals");
         return Ok(());
     }
@@ -262,6 +304,22 @@ mod tests {
 
     struct FakeSignaller {
         signalled: RefCell<Vec<u32>>,
+    }
+
+    struct FakeConfirmer {
+        answers: Vec<bool>,
+        asked: RefCell<Vec<u32>>,
+    }
+
+    impl Confirmer for FakeConfirmer {
+        fn confirm(&mut self, p: &Proc) -> bool {
+            self.asked.borrow_mut().push(p.pid);
+            if self.answers.is_empty() {
+                false
+            } else {
+                self.answers.remove(0)
+            }
+        }
     }
 
     impl FakeSignaller {
@@ -331,7 +389,7 @@ mod tests {
     fn close_refuses_without_filter_or_pid() {
         let src = FakeSource(procs());
         let sig = FakeSignaller::new();
-        let err = close(&src, &sig, &close_opts(None, &[], false, true)).unwrap_err();
+        let err = close(&src, &sig, &close_opts(None, &[], false, true), None).unwrap_err();
         assert!(err.contains("refusing"));
         assert!(sig.signalled().is_empty());
     }
@@ -344,6 +402,7 @@ mod tests {
             &src,
             &sig,
             &close_opts(claude_filter(), &[70, 999], false, false),
+            None,
         )
         .unwrap();
         assert!(sig.signalled().is_empty());
@@ -357,6 +416,7 @@ mod tests {
             &src,
             &sig,
             &close_opts(claude_filter(), &[70, 999], false, true),
+            None,
         )
         .unwrap();
         // largest first; pid 70 via filter+pid deduped; protected 50 + missing 999 skipped
@@ -371,6 +431,7 @@ mod tests {
             &src,
             &sig,
             &close_opts(claude_filter(), &[999], false, true),
+            None,
         )
         .unwrap();
         assert!(sig.signalled().is_empty());
@@ -385,9 +446,36 @@ mod tests {
             proc_(62, 1, "claude", 100, 9_000),
         ]);
         let sig = FakeSignaller::new();
-        close(&src, &sig, &close_opts(claude_filter(), &[], true, true)).unwrap();
+        close(
+            &src,
+            &sig,
+            &close_opts(claude_filter(), &[], true, true),
+            None,
+        )
+        .unwrap();
         // Roots by RSS: 60 then 62. Child 61 goes before its root 60.
         assert_eq!(sig.signalled(), vec![61, 60, 62]);
+    }
+
+    #[test]
+    fn close_pick_keeps_only_confirmed_roots_and_signals_them() {
+        let src = FakeSource(procs());
+        let sig = FakeSignaller::new();
+        let mut confirmer = FakeConfirmer {
+            answers: vec![false, true],
+            asked: RefCell::new(Vec::new()),
+        };
+        close(
+            &src,
+            &sig,
+            &close_opts(claude_filter(), &[], false, false),
+            Some(&mut confirmer),
+        )
+        .unwrap();
+        // Roots by RSS: 60 then 70. 60 is declined; 70 is confirmed and
+        // signalled even though --yes was not passed.
+        assert_eq!(*confirmer.asked.borrow(), vec![60, 70]);
+        assert_eq!(sig.signalled(), vec![70]);
     }
 
     #[test]
