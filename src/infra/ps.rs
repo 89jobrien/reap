@@ -8,7 +8,7 @@ pub struct PsSource;
 impl ProcessSource for PsSource {
     fn snapshot(&self) -> Result<Vec<Proc>, Error> {
         let out = Command::new("ps")
-            .args(["-Ao", "pid=,ppid=,rss=,etime=,args="])
+            .args(["-Ao", "pid=,ppid=,rss=,etime=,uid=,args="])
             .output()
             .map_err(|e| Error::Snapshot(format!("failed to run ps: {e}")))?;
         if !out.status.success() {
@@ -29,6 +29,7 @@ pub fn parse_line(line: &str) -> Option<Proc> {
     let rss_kb = take(&mut rest).parse::<u64>().ok()?;
     // Invalid etime is not silently treated as age 0; skip the row.
     let age_secs = parse_etime(take(&mut rest))?;
+    let uid = take(&mut rest).parse::<u32>().ok()?;
     let args = rest.trim().to_string();
     let argv0 = args
         .split_whitespace()
@@ -41,6 +42,7 @@ pub fn parse_line(line: &str) -> Option<Proc> {
     Some(Proc {
         pid,
         ppid,
+        uid,
         rss_kb,
         age_secs,
         argv0,
@@ -116,10 +118,11 @@ mod tests {
 
     #[test]
     fn parse_line_reads_ps_row() {
-        let p = parse_line("  123     1  2048 01:02:03 /opt/homebrew/bin/claude --resume x")
+        let p = parse_line("  123     1  2048 01:02:03    501 /opt/homebrew/bin/claude --resume x")
             .expect("row should parse");
         assert_eq!(p.pid, 123);
         assert_eq!(p.ppid, 1);
+        assert_eq!(p.uid, 501);
         assert_eq!(p.rss_kb, 2048);
         assert_eq!(p.age_secs, 3_723);
         assert_eq!(p.argv0, "claude");

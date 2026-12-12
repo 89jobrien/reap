@@ -16,6 +16,7 @@ pub enum Kind {
 pub struct Proc {
     pub pid: u32,
     pub ppid: u32,
+    pub uid: u32,
     pub rss_kb: u64,
     pub age_secs: u64,
     pub argv0: String,
@@ -243,10 +244,98 @@ pub fn select_tree<'a>(lineage: &Lineage<'a>, filter: &Filter) -> Vec<Subtree<'a
 pub struct ClosePlan<'a> {
     /// Direct matches, largest resident memory first.
     pub roots: Vec<Subtree<'a>>,
-    /// Processes refused because they are reap or one of its ancestors.
-    pub protected: Vec<&'a Proc>,
+    /// Processes refused by protection, in plan order.
+    pub protected: Vec<Refusal<'a>>,
     /// Explicit PIDs that do not appear in the process table.
     pub missing: Vec<u32>,
+}
+
+/// Why a process is never signalled.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Guard {
+    /// reap itself or one of its ancestors.
+    SelfOrAncestor,
+    /// Owned by root or a system user.
+    SystemUser,
+    /// Executable lives under a system or application path.
+    SystemPath,
+    /// Infrastructure whose death would disrupt the machine or session.
+    CriticalService,
+}
+
+impl Guard {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::SelfOrAncestor => "this reap process or its ancestor",
+            Self::SystemUser => "system user",
+            Self::SystemPath => "system path",
+            Self::CriticalService => "critical service",
+        }
+    }
+}
+
+/// One process refused by a close, with the reason.
+#[derive(Debug)]
+pub struct Refusal<'a> {
+    pub proc: &'a Proc,
+    pub guard: Guard,
+}
+
+/// Infrastructure guard for a single process, independent of matching.
+/// Guards apply to targets only; processes that die with a target tree are
+/// governed by their root.
+pub fn guard(p: &Proc) -> Option<Guard> {
+    if p.uid < 500 {
+        return Some(Guard::SystemUser);
+    }
+    if is_system_path(&p.args) {
+        return Some(Guard::SystemPath);
+    }
+    if is_critical_service(&p.argv0) {
+        return Some(Guard::CriticalService);
+    }
+    None
+}
+
+fn is_system_path(args: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "/System/",
+        "/usr/bin/",
+        "/usr/sbin/",
+        "/sbin/",
+        "/usr/libexec/",
+        "/Applications/",
+    ];
+    let exe = args.split_whitespace().next().unwrap_or("");
+    PREFIXES.iter().any(|prefix| exe.starts_with(prefix))
+}
+
+fn is_critical_service(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "launchd",
+        "systemd",
+        "dockerd",
+        "containerd",
+        "postgres",
+        "redis-server",
+        "mongod",
+        "mysqld",
+        "pm2",
+        "supervisord",
+        "tmux",
+        "screen",
+        "vim",
+        "nvim",
+        "emacs",
+        "sshd",
+        "ssh-agent",
+        "gpg-agent",
+        "login",
+        "zsh",
+        "bash",
+        "nu",
+    ];
+    NAMES.contains(&name)
 }
 
 impl<'a> ClosePlan<'a> {
@@ -263,7 +352,7 @@ impl<'a> ClosePlan<'a> {
 
 /// Plans a close. A process is a root if it matches `filter` or its PID is in
 /// `pids`. With `cascade`, every descendant of a root is included too.
-/// Reap and its ancestors are never targets.
+/// Reap, its ancestors, and guarded infrastructure are never targets.
 pub fn plan_close<'a>(
     lineage: &Lineage<'a>,
     filter: Option<&Filter>,
@@ -271,7 +360,7 @@ pub fn plan_close<'a>(
     self_pid: u32,
     cascade: bool,
 ) -> ClosePlan<'a> {
-    let protected = lineage.ancestors(self_pid);
+    let own_chain = lineage.ancestors(self_pid);
 
     let mut matched: Vec<&Proc> = lineage
         .procs
@@ -280,9 +369,19 @@ pub fn plan_close<'a>(
         .collect();
     matched.sort_by_key(|a| std::cmp::Reverse(a.rss_kb));
 
-    let (mut protected_hits, roots): (Vec<&Proc>, Vec<&Proc>) = matched
-        .into_iter()
-        .partition(|p| protected.contains(&p.pid));
+    let mut protected: Vec<Refusal> = Vec::new();
+    let mut roots: Vec<&Proc> = Vec::new();
+    for p in matched {
+        let reason = if own_chain.contains(&p.pid) {
+            Some(Guard::SelfOrAncestor)
+        } else {
+            guard(p)
+        };
+        match reason {
+            Some(guard) => protected.push(Refusal { proc: p, guard }),
+            None => roots.push(p),
+        }
+    }
 
     let mut subtrees = if cascade {
         forest(lineage, &roots)
@@ -301,8 +400,11 @@ pub fn plan_close<'a>(
             let descendants = std::mem::take(&mut subtree.descendants);
             let mut kept = Vec::with_capacity(descendants.len());
             for d in descendants {
-                if protected.contains(&d.pid) {
-                    protected_hits.push(d);
+                if own_chain.contains(&d.pid) {
+                    protected.push(Refusal {
+                        proc: d,
+                        guard: Guard::SelfOrAncestor,
+                    });
                 } else {
                     kept.push(d);
                 }
@@ -319,7 +421,7 @@ pub fn plan_close<'a>(
 
     ClosePlan {
         roots: subtrees,
-        protected: protected_hits,
+        protected,
         missing,
     }
 }
@@ -347,6 +449,7 @@ mod tests {
         Proc {
             pid,
             ppid,
+            uid: 501,
             rss_kb,
             age_secs,
             argv0: argv0.into(),
@@ -387,7 +490,7 @@ mod tests {
         let plan = plan_close(&lineage, Some(&f), &[70, 999], 100, false);
         let roots: Vec<u32> = plan.roots.iter().map(|s| s.root.pid).collect();
         assert_eq!(roots, vec![60, 70]);
-        let protected: Vec<u32> = plan.protected.iter().map(|p| p.pid).collect();
+        let protected: Vec<u32> = plan.protected.iter().map(|r| r.proc.pid).collect();
         assert_eq!(protected, vec![50]);
         assert_eq!(plan.missing, vec![999]);
     }
@@ -678,5 +781,43 @@ mod tests {
         };
         let ids: Vec<u32> = select_orphans(&lineage, &f).iter().map(|p| p.pid).collect();
         assert_eq!(ids, vec![10, 12]);
+    }
+
+    #[test]
+    fn guard_protects_system_users_paths_and_services() {
+        assert_eq!(guard(&proc_(1, 0, "claude", 1, 0)), None);
+
+        let root_owned = Proc {
+            uid: 0,
+            ..proc_(2, 1, "claude", 1, 0)
+        };
+        assert_eq!(guard(&root_owned), Some(Guard::SystemUser));
+
+        let mut system_tool = proc_(3, 1, "claude", 1, 0);
+        system_tool.args = "/usr/bin/claude --resume".into();
+        assert_eq!(guard(&system_tool), Some(Guard::SystemPath));
+
+        assert_eq!(
+            guard(&proc_(4, 1, "postgres", 1, 0)),
+            Some(Guard::CriticalService)
+        );
+    }
+
+    #[test]
+    fn plan_refuses_guarded_processes() {
+        let procs = vec![
+            proc_(10, 1, "claude", 200, 0),
+            Proc {
+                uid: 0,
+                ..proc_(11, 10, "claude", 100, 0)
+            },
+        ];
+        let lineage = Lineage::new(&procs);
+        let plan = plan_close(&lineage, None, &[10, 11], 1, false);
+        assert_eq!(plan.roots.len(), 1);
+        assert_eq!(plan.roots[0].root.pid, 10);
+        assert_eq!(plan.protected.len(), 1);
+        assert_eq!(plan.protected[0].proc.pid, 11);
+        assert_eq!(plan.protected[0].guard, Guard::SystemUser);
     }
 }

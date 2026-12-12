@@ -171,7 +171,7 @@ fn close(
         eprintln!("pid {pid} not found, skipping");
     }
     for p in &plan.protected {
-        eprintln!("skipping {} (this reap process or its ancestor)", p.pid);
+        eprintln!("skipping {} ({})", p.proc.pid, p.guard.describe());
     }
     if plan.roots.is_empty() {
         println!("nothing to close");
@@ -248,6 +248,7 @@ mod tests {
         Proc {
             pid,
             ppid,
+            uid: 501,
             rss_kb,
             age_secs,
             argv0: argv0.into(),

@@ -108,6 +108,7 @@ mod tests {
         Proc {
             pid,
             ppid,
+            uid: 501,
             rss_kb,
             age_secs,
             argv0: argv0.into(),
